@@ -61,12 +61,25 @@ func SearchUserTokens(userId int, keyword string) (tokens []*Token, err error) {
 
 // GetUserTokenByName looks up one of a user's tokens by exact name — a prefix
 // of a longer name must not match, unlike SearchUserTokens. When several rows
-// share the name the earliest created one (smallest Id) is returned.
+// share the name, a LIVE row (status enabled and not expired as of nowUnix)
+// wins over any dead row; among rows of equal liveness the earliest created one
+// (smallest Id) is returned. This live-first ordering is what makes recover
+// converge: once recover mints a fresh live row, the next lookup re-reads that
+// same row instead of re-reading the old dead row and minting yet another one
+// (which would grow the table forever and hand the client a new key each time).
 // No rows is (nil, nil), not an error, so the caller can answer found:false.
-func GetUserTokenByName(userId int, name string) (*Token, error) {
+func GetUserTokenByName(userId int, name string, nowUnix int64) (*Token, error) {
 	var token Token
+	// Both interpolated values are integers (a status constant and a Unix
+	// timestamp), so the raw ORDER BY string carries no injection surface. gorm's
+	// Order() only accepts a raw string here, and the repo already relies on raw
+	// comma-bearing Order strings (see GetAllUserTokens: "unlimited_quota desc,
+	// remain_quota desc").
+	liveFirst := fmt.Sprintf(
+		"CASE WHEN status = %d AND (expired_time = -1 OR expired_time > %d) THEN 0 ELSE 1 END, id ASC",
+		TokenStatusEnabled, nowUnix)
 	err := DB.Where("user_id = ? AND name = ?", userId, name).
-		Order("id asc").First(&token).Error
+		Order(liveFirst).First(&token).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, nil
 	}

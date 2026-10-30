@@ -25,6 +25,14 @@ import (
 // nonces because the package-level nonce store survives across test cases.
 const testVectorPhone = "+8613711112222"
 
+// bareFixtureKey is a realistic production-shaped Token.Key: 48 alphanumeric
+// chars, stored BARE (no "sk-" prefix). The "sk-" prefix is a client-side
+// transport convention that middleware.TokenAuth TrimPrefix()es before lookup;
+// storing it in the char(48) Key column would both overflow the column and
+// produce a credential that can never authenticate. Fixtures must never use a
+// "sk-..." value because that shape is impossible in production.
+const bareFixtureKey = "abcdefghij0123456789ABCDEFGHIJ0123456789abcdEFGH"
+
 // setupDongbuddyHandlerTestDB builds a dedicated in-memory database and
 // reassigns the model package-global DB (Go tests cannot import the model
 // package's own setup). gorm's logger is discarded so the expected
@@ -33,6 +41,10 @@ const testVectorPhone = "+8613711112222"
 // package-level nonce store.
 func setupDongbuddyHandlerTestDB(t *testing.T) {
 	t.Helper()
+	// Save the package-global DB so cleanup can restore it: leaving model.DB
+	// pointing at a closed connection would dangle for any later test that
+	// reads it before re-setup (Minor #5).
+	oldDB := model.DB
 	db, err := gorm.Open(sqlite.Open("file::memory:"), &gorm.Config{Logger: gormlogger.Discard})
 	if err != nil {
 		t.Fatalf("open in-memory db: %v", err)
@@ -47,8 +59,11 @@ func setupDongbuddyHandlerTestDB(t *testing.T) {
 	if err := db.AutoMigrate(&model.User{}, &model.Token{}); err != nil {
 		t.Fatalf("automigrate: %v", err)
 	}
-	t.Cleanup(func() { _ = sqlDB.Close() })
 	model.DB = db
+	t.Cleanup(func() {
+		_ = sqlDB.Close()
+		model.DB = oldDB
+	})
 }
 
 // setDongbuddySecrets points the recover config at the shared test secret and
@@ -228,7 +243,7 @@ func TestDongbuddyRecover_HappyPath(t *testing.T) {
 
 	// AccessToken empty on purpose: verifies the EnsureUserAccessToken fallback.
 	user := fixtureRecoverUser(t, "kb-aaaaaaaa", testVectorPhone, "", model.UserStatusEnabled)
-	fixtureRecoverToken(t, user.Id, "sk-test123", model.TokenStatusEnabled, -1)
+	fixtureRecoverToken(t, user.Id, bareFixtureKey, model.TokenStatusEnabled, -1)
 
 	ticket := signDongbuddyTestTicket(t, testVectorPhone, "handler-nonce-happy")
 	rec, env := postDongbuddyRecover(t, ticket)
@@ -250,9 +265,18 @@ func TestDongbuddyRecover_HappyPath(t *testing.T) {
 	if env.Data.User.Group != "default" {
 		t.Errorf("user.group = %q, want %q", env.Data.User.Group, "default")
 	}
-	// INV-1: the existing sk- key must come back verbatim, never rotated.
-	if env.Data.ApiKey != "sk-test123" {
-		t.Errorf("apiKey = %q, want existing %q verbatim (INV-1: no rotation)", env.Data.ApiKey, "sk-test123")
+	// INV-1: the existing key must come back verbatim, never rotated. The
+	// response apiKey must equal the stored Token.Key byte-for-byte (Critical #1:
+	// the stored key is BARE, so the response is bare too — no "sk-" added).
+	if env.Data.ApiKey != bareFixtureKey {
+		t.Errorf("apiKey = %q, want existing bare key %q verbatim (INV-1: no rotation)", env.Data.ApiKey, bareFixtureKey)
+	}
+	var storedToken model.Token
+	if err := model.DB.Where("user_id = ? AND name = ?", user.Id, "kunbuddy-default").First(&storedToken).Error; err != nil {
+		t.Fatalf("reload stored token: %v", err)
+	}
+	if env.Data.ApiKey != storedToken.Key {
+		t.Errorf("apiKey = %q, want byte-for-byte equal to stored Token.Key %q", env.Data.ApiKey, storedToken.Key)
 	}
 	if env.Data.AccessToken == "" {
 		t.Fatal("accessToken = empty, want the EnsureUserAccessToken-generated value")
@@ -298,7 +322,7 @@ func TestDongbuddyRecover_SquattedUsername_FoundFalse(t *testing.T) {
 	setDongbuddySecrets(t)
 
 	user := fixtureRecoverUser(t, "kb-ZZZZZZZZ", testVectorPhone, "at-squatted", model.UserStatusEnabled)
-	fixtureRecoverToken(t, user.Id, "sk-test123", model.TokenStatusEnabled, -1)
+	fixtureRecoverToken(t, user.Id, bareFixtureKey, model.TokenStatusEnabled, -1)
 
 	ticket := signDongbuddyTestTicket(t, testVectorPhone, "handler-nonce-squat")
 	rec, env := postDongbuddyRecover(t, ticket)
@@ -308,7 +332,7 @@ func TestDongbuddyRecover_SquattedUsername_FoundFalse(t *testing.T) {
 	if !env.Success || env.Data.Found {
 		t.Fatalf("success=%v found=%v, want true/false for squatted username", env.Success, env.Data.Found)
 	}
-	if strings.Contains(rec.Body.String(), "sk-test123") {
+	if strings.Contains(rec.Body.String(), bareFixtureKey) {
 		t.Errorf("squatted account must not leak its key, got %s", rec.Body.String())
 	}
 }
@@ -319,7 +343,7 @@ func TestDongbuddyRecover_DisabledUser_FoundFalse(t *testing.T) {
 	setDongbuddySecrets(t)
 
 	user := fixtureRecoverUser(t, "kb-bbbbbbbb", testVectorPhone, "at-disabled-user", model.UserStatusDisabled)
-	fixtureRecoverToken(t, user.Id, "sk-test123", model.TokenStatusEnabled, -1)
+	fixtureRecoverToken(t, user.Id, bareFixtureKey, model.TokenStatusEnabled, -1)
 
 	ticket := signDongbuddyTestTicket(t, testVectorPhone, "handler-nonce-disabled-user")
 	rec, env := postDongbuddyRecover(t, ticket)
@@ -329,19 +353,21 @@ func TestDongbuddyRecover_DisabledUser_FoundFalse(t *testing.T) {
 	if !env.Success || env.Data.Found {
 		t.Fatalf("success=%v found=%v, want true/false for disabled user", env.Success, env.Data.Found)
 	}
-	if strings.Contains(rec.Body.String(), "sk-test123") {
+	if strings.Contains(rec.Body.String(), bareFixtureKey) {
 		t.Errorf("disabled account must not leak its key, got %s", rec.Body.String())
 	}
 }
 
-// Appended requirement C: a disabled token counts as missing → a fresh sk- key
-// is minted; INV-1 is kept because the dead row is untouched, not rotated.
+// Appended requirement C: a disabled token counts as missing → a fresh key is
+// minted; INV-1 is kept because the dead row is untouched, not rotated.
+// Critical #1: the freshly minted key must be BARE (no "sk-" prefix), else it
+// overflows the char(48) column and can never authenticate via TokenAuth.
 func TestDongbuddyRecover_DisabledToken_Reminted(t *testing.T) {
 	setupDongbuddyHandlerTestDB(t)
 	setDongbuddySecrets(t)
 
 	user := fixtureRecoverUser(t, "kb-cccccccc", testVectorPhone, "at-disabled-token", model.UserStatusEnabled)
-	fixtureRecoverToken(t, user.Id, "sk-test123", model.TokenStatusDisabled, -1)
+	fixtureRecoverToken(t, user.Id, bareFixtureKey, model.TokenStatusDisabled, -1)
 
 	ticket := signDongbuddyTestTicket(t, testVectorPhone, "handler-nonce-disabled-token")
 	rec, env := postDongbuddyRecover(t, ticket)
@@ -351,16 +377,70 @@ func TestDongbuddyRecover_DisabledToken_Reminted(t *testing.T) {
 	if !env.Success || !env.Data.Found {
 		t.Fatalf("success=%v found=%v, want true/true", env.Success, env.Data.Found)
 	}
-	if !strings.HasPrefix(env.Data.ApiKey, "sk-") || env.Data.ApiKey == "sk-test123" {
-		t.Errorf("apiKey = %q, want a freshly minted sk- key (not the disabled sk-test123)", env.Data.ApiKey)
+	// The minted key must be a bare key: no "sk-" prefix, non-empty, and not the
+	// disabled fixture value.
+	if strings.HasPrefix(env.Data.ApiKey, "sk-") {
+		t.Errorf("apiKey = %q, want a BARE minted key (no sk- prefix)", env.Data.ApiKey)
+	}
+	if env.Data.ApiKey == "" {
+		t.Error("apiKey = empty, want a freshly minted bare key")
+	}
+	if env.Data.ApiKey == bareFixtureKey {
+		t.Errorf("apiKey = %q, want a fresh key, not the disabled fixture value", env.Data.ApiKey)
 	}
 	// The disabled row must remain untouched (minting never invalidates or
 	// mutates a held credential, INV-1).
 	var old model.Token
-	if err := model.DB.Where("`key` = ?", "sk-test123").First(&old).Error; err != nil {
+	if err := model.DB.Where("`key` = ?", bareFixtureKey).First(&old).Error; err != nil {
 		t.Fatalf("old disabled token row: %v", err)
 	}
 	if old.Status != model.TokenStatusDisabled {
 		t.Errorf("old token status = %d, want still disabled %d", old.Status, model.TokenStatusDisabled)
+	}
+}
+
+// Important #3 (convergence): once recover mints a fresh live row for a dead
+// kunbuddy-default, the NEXT recover must re-read that live row (live-first
+// ordering in GetUserTokenByName) instead of minting yet another row. Without
+// convergence every recover returns a different apiKey and grows the table,
+// forcing the client to re-adopt forever.
+func TestDongbuddyRecover_ConvergesAfterRemint(t *testing.T) {
+	setupDongbuddyHandlerTestDB(t)
+	setDongbuddySecrets(t)
+
+	user := fixtureRecoverUser(t, "kb-dddddddd", testVectorPhone, "at-converge", model.UserStatusEnabled)
+	// A single dead (disabled) kunbuddy-default row: the first recover must mint.
+	fixtureRecoverToken(t, user.Id, bareFixtureKey, model.TokenStatusDisabled, -1)
+
+	// First recover → mints a fresh bare key.
+	ticket1 := signDongbuddyTestTicket(t, testVectorPhone, "handler-nonce-converge-1")
+	rec1, env1 := postDongbuddyRecover(t, ticket1)
+	if rec1.Code != http.StatusOK || !env1.Data.Found {
+		t.Fatalf("first recover: status=%d found=%v, want 200/true (body=%s)", rec1.Code, env1.Data.Found, rec1.Body.String())
+	}
+	firstKey := env1.Data.ApiKey
+	if strings.HasPrefix(firstKey, "sk-") || firstKey == "" || firstKey == bareFixtureKey {
+		t.Fatalf("first minted apiKey = %q, want a fresh bare key (not sk-prefixed, not the dead fixture)", firstKey)
+	}
+	var countAfterFirst int64
+	if err := model.DB.Model(&model.Token{}).Where("user_id = ?", user.Id).Count(&countAfterFirst).Error; err != nil {
+		t.Fatalf("count after first: %v", err)
+	}
+
+	// Second recover (NEW nonce, same phone) → must converge on the live row.
+	ticket2 := signDongbuddyTestTicket(t, testVectorPhone, "handler-nonce-converge-2")
+	rec2, env2 := postDongbuddyRecover(t, ticket2)
+	if rec2.Code != http.StatusOK || !env2.Data.Found {
+		t.Fatalf("second recover: status=%d found=%v, want 200/true (body=%s)", rec2.Code, env2.Data.Found, rec2.Body.String())
+	}
+	if env2.Data.ApiKey != firstKey {
+		t.Errorf("second apiKey = %q, want SAME as first %q (must converge, not re-mint)", env2.Data.ApiKey, firstKey)
+	}
+	var countAfterSecond int64
+	if err := model.DB.Model(&model.Token{}).Where("user_id = ?", user.Id).Count(&countAfterSecond).Error; err != nil {
+		t.Fatalf("count after second: %v", err)
+	}
+	if countAfterSecond != countAfterFirst {
+		t.Errorf("token rows grew from %d to %d; second recover must not mint again", countAfterFirst, countAfterSecond)
 	}
 }

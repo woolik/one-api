@@ -171,6 +171,11 @@ func DongbuddyRecover(c *gin.Context) {
 		c.JSON(http.StatusUnauthorized, gin.H{"success": false, "message": "invalid ticket"})
 		return
 	}
+	// The nonce is burned here on successful verify (single-use). If a downstream
+	// DB failure occurs after this point, a retry with the SAME ticket will 401
+	// (nonce already consumed). That is acceptable semantics: the client holds the
+	// recover secret and can self-heal by signing a fresh ticket, so we do not roll
+	// the nonce back.
 	if !consumeDongbuddyNonce(payload.Nonce, time.Now().Unix()) {
 		c.JSON(http.StatusUnauthorized, gin.H{"success": false, "message": "invalid ticket"})
 		return
@@ -213,12 +218,12 @@ func DongbuddyRecover(c *gin.Context) {
 		return
 	}
 
-	token, err := model.GetUserTokenByName(user.Id, dongbuddyDefaultTokenName)
+	now := helper.GetTimestamp()
+	token, err := model.GetUserTokenByName(user.Id, dongbuddyDefaultTokenName, now)
 	if err != nil {
 		internalError("token lookup failed", err)
 		return
 	}
-	now := helper.GetTimestamp()
 	// Requirement C: a token that is not enabled or has expired counts as
 	// missing. Minting a new row leaves any held credential untouched, so
 	// INV-1 is preserved.
@@ -227,9 +232,14 @@ func DongbuddyRecover(c *gin.Context) {
 		(token.ExpiredTime != -1 && token.ExpiredTime < now)
 	if dead {
 		token = &model.Token{
-			UserId:         user.Id,
-			Name:           dongbuddyDefaultTokenName,
-			Key:            "sk-" + random.GenerateKey(),
+			UserId: user.Id,
+			Name:   dongbuddyDefaultTokenName,
+			// BARE key, byte-for-byte mirroring controller/token.go AddToken. The
+			// Token.Key column is char(48) and GenerateKey() already yields 48
+			// chars, so a "sk-" prefix would overflow it; and middleware.TokenAuth
+			// TrimPrefix("sk-")s the incoming key before lookup, so a stored
+			// "sk-"-prefixed key would never authenticate (dead credential).
+			Key:            random.GenerateKey(),
 			Status:         model.TokenStatusEnabled,
 			CreatedTime:    now,
 			AccessedTime:   now,

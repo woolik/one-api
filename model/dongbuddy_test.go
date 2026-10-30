@@ -2,6 +2,7 @@ package model
 
 import (
 	"testing"
+	"time"
 
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
@@ -17,6 +18,10 @@ import (
 // every fixture row must carry distinct values for both.
 func setupDongbuddyTestDB(t *testing.T) {
 	t.Helper()
+	// Save the package-global DB so cleanup can restore it: leaving DB pointing
+	// at a closed connection would dangle for any later test that reads it
+	// before re-setup (Minor #5).
+	oldDB := DB
 	db, err := gorm.Open(sqlite.Open("file::memory:"), &gorm.Config{Logger: gormlogger.Discard})
 	if err != nil {
 		t.Fatalf("open in-memory db: %v", err)
@@ -32,8 +37,11 @@ func setupDongbuddyTestDB(t *testing.T) {
 		t.Fatalf("get sql.DB: %v", err)
 	}
 	sqlDB.SetMaxOpenConns(1)
-	t.Cleanup(func() { _ = sqlDB.Close() })
 	DB = db
+	t.Cleanup(func() {
+		_ = sqlDB.Close()
+		DB = oldDB
+	})
 }
 
 // fixtureUser creates a user via DB.Create (bypassing User.Insert, which would
@@ -182,7 +190,8 @@ func TestGetUserTokenByName_ExactMatch(t *testing.T) {
 		t.Fatalf("create duplicate token: %v", err)
 	}
 
-	got, err := GetUserTokenByName(owner.Id, "kunbuddy-default")
+	now := time.Now().Unix()
+	got, err := GetUserTokenByName(owner.Id, "kunbuddy-default", now)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -200,12 +209,76 @@ func TestGetUserTokenByName_ExactMatch(t *testing.T) {
 	}
 
 	// "kunbuddy" is a prefix of "kunbuddy-default" but not an exact match.
-	got, err = GetUserTokenByName(owner.Id, "kunbuddy")
+	got, err = GetUserTokenByName(owner.Id, "kunbuddy", now)
 	if err != nil {
 		t.Fatalf("expected nil error for no rows, got %v", err)
 	}
 	if got != nil {
 		t.Fatalf("prefix must not match, got %+v", got)
+	}
+}
+
+// TestGetUserTokenByName_PrefersLiveOverDead pins the live-first ordering that
+// makes recover converge (Important #3): when the earliest row (smallest Id) is
+// dead but a later row is live, the LIVE row must win so a second recover
+// re-reads the freshly minted row instead of minting yet another one.
+func TestGetUserTokenByName_PrefersLiveOverDead(t *testing.T) {
+	setupDongbuddyTestDB(t)
+	owner := fixtureUser(t, "kb-aaaaaaaa", "+8613711112222", "at-kb-a")
+	now := time.Now().Unix()
+
+	// Dead row created FIRST → smaller Id (disabled).
+	dead := Token{UserId: owner.Id, Name: "kunbuddy-default", Key: "key-dead", Status: TokenStatusDisabled, ExpiredTime: -1}
+	if err := DB.Create(&dead).Error; err != nil {
+		t.Fatalf("create dead token: %v", err)
+	}
+	// Live row created SECOND → larger Id (enabled, expires in the future).
+	live := Token{UserId: owner.Id, Name: "kunbuddy-default", Key: "key-live", Status: TokenStatusEnabled, ExpiredTime: now + 3600}
+	if err := DB.Create(&live).Error; err != nil {
+		t.Fatalf("create live token: %v", err)
+	}
+	if dead.Id >= live.Id {
+		t.Fatalf("fixture invariant broken: dead.Id=%d must be < live.Id=%d", dead.Id, live.Id)
+	}
+
+	got, err := GetUserTokenByName(owner.Id, "kunbuddy-default", now)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got == nil || got.Id != live.Id {
+		t.Fatalf("expected the LIVE token Id=%d, got %+v (live must win over the earlier dead row)", live.Id, got)
+	}
+}
+
+// TestGetUserTokenByName_AllDeadReturnsSmallestId pins the fallback: when no row
+// is live, the earliest (smallest Id) dead row is returned so the handler can
+// deterministically decide to mint a fresh one. Covers the expired_time clause
+// (enabled-but-expired counts as dead).
+func TestGetUserTokenByName_AllDeadReturnsSmallestId(t *testing.T) {
+	setupDongbuddyTestDB(t)
+	owner := fixtureUser(t, "kb-aaaaaaaa", "+8613711112222", "at-kb-a")
+	now := time.Now().Unix()
+
+	// Expired row created FIRST → smaller Id (enabled but expired_time in past).
+	expired := Token{UserId: owner.Id, Name: "kunbuddy-default", Key: "key-expired", Status: TokenStatusEnabled, ExpiredTime: now - 100}
+	if err := DB.Create(&expired).Error; err != nil {
+		t.Fatalf("create expired token: %v", err)
+	}
+	// Disabled row created SECOND → larger Id.
+	disabled := Token{UserId: owner.Id, Name: "kunbuddy-default", Key: "key-disabled", Status: TokenStatusDisabled, ExpiredTime: -1}
+	if err := DB.Create(&disabled).Error; err != nil {
+		t.Fatalf("create disabled token: %v", err)
+	}
+	if expired.Id >= disabled.Id {
+		t.Fatalf("fixture invariant broken: expired.Id=%d must be < disabled.Id=%d", expired.Id, disabled.Id)
+	}
+
+	got, err := GetUserTokenByName(owner.Id, "kunbuddy-default", now)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got == nil || got.Id != expired.Id {
+		t.Fatalf("expected the smallest-Id dead row Id=%d, got %+v", expired.Id, got)
 	}
 }
 
