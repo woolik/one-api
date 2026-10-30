@@ -7,8 +7,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"regexp"
 	"strings"
 	"sync"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/songquanpeng/one-api/common/config"
+	"github.com/songquanpeng/one-api/common/helper"
+	"github.com/songquanpeng/one-api/common/logger"
+	"github.com/songquanpeng/one-api/common/random"
+	"github.com/songquanpeng/one-api/model"
 )
 
 // DongbuddyTicketPayload is the trust root of the cross-device phone token
@@ -104,4 +114,150 @@ func consumeDongbuddyNonce(nonce string, nowUnix int64) bool {
 	}
 	dongbuddyNonceSeen[nonce] = nowUnix + dongbuddyNonceTTLSeconds
 	return true
+}
+
+// dongbuddyDefaultTokenName is the fixed sk- key name the managed account
+// carries; recover reads it back verbatim (INV-1) and only mints a fresh one
+// when it is missing or dead.
+const dongbuddyDefaultTokenName = "kunbuddy-default"
+
+// dongbuddyUsernameRe is the managed-account shape gate, kept byte-for-byte
+// identical to the kunbuddy-ultra client regex. The SQL LIKE 'kb-%' filter is
+// case-insensitive and registration is open, so a stranger can squat a
+// kb-prefixed username with a victim's phone in display_name; anything that
+// is not exactly kb-<8 lowercase hex> is treated as not found (requirement A).
+var dongbuddyUsernameRe = regexp.MustCompile(`^kb-[0-9a-f]{8}$`)
+
+// maskPhone redacts a phone for audit logs, keeping the first 3 and last 4
+// characters (INV-4). Anything too short to redact meaningfully is fully
+// masked so a malformed value never leaks whole.
+func maskPhone(phone string) string {
+	if len(phone) <= 7 {
+		return "***"
+	}
+	return phone[:3] + "****" + phone[len(phone)-4:]
+}
+
+// DongbuddyRecover handles POST /api/dongbuddy/recover: it verifies the HMAC
+// ticket, then adopts the earliest kb- managed account whose display_name
+// holds the phone, returning its username/group/access_token/sk- key. It is
+// idempotent (INV-1): it never resets a password nor rotates a live
+// access_token or sk- key; EnsureUserAccessToken (only when empty) and minting
+// a fresh kunbuddy-default token (only when missing or dead) are the sole
+// controlled side effects.
+func DongbuddyRecover(c *gin.Context) {
+	current := config.DongbuddyRecoverSecret
+	previous := config.DongbuddyRecoverSecretPrevious
+	if current == "" && previous == "" {
+		c.JSON(http.StatusServiceUnavailable, gin.H{
+			"success": false,
+			"message": "dongbuddy recover not configured",
+		})
+		return
+	}
+
+	var body struct {
+		Ticket string `json:"ticket"`
+	}
+	if err := c.ShouldBindJSON(&body); err != nil {
+		c.JSON(http.StatusUnauthorized, gin.H{"success": false, "message": "invalid ticket"})
+		return
+	}
+
+	payload, err := verifyDongbuddyTicket(body.Ticket, []string{current, previous}, time.Now().Unix())
+	if err != nil {
+		// Uniform 401 regardless of cause — do not distinguish bad/expired/
+		// malformed to avoid an oracle for probing.
+		c.JSON(http.StatusUnauthorized, gin.H{"success": false, "message": "invalid ticket"})
+		return
+	}
+	if !consumeDongbuddyNonce(payload.Nonce, time.Now().Unix()) {
+		c.JSON(http.StatusUnauthorized, gin.H{"success": false, "message": "invalid ticket"})
+		return
+	}
+
+	notFound := func() {
+		c.JSON(http.StatusOK, gin.H{"success": true, "message": "", "data": gin.H{"found": false}})
+	}
+	// Internal failures must NOT answer found:false — that would tell the
+	// client "no such account" and invite re-registration. They go through the
+	// standard one-api success:false envelope instead.
+	internalError := func(what string, err error) {
+		logger.SysError("[dongbuddy-recover] " + what + ": " + err.Error())
+		c.JSON(http.StatusOK, gin.H{"success": false, "message": "internal error"})
+	}
+
+	user, err := model.GetEarliestDongbuddyUserByPhone(payload.Phone)
+	if err != nil {
+		internalError("lookup failed", err)
+		return
+	}
+	// Requirement A: shape gate — a squatted kb-prefixed username is not the
+	// canonical managed account even though LIKE 'kb-%' matched it.
+	if user == nil || !dongbuddyUsernameRe.MatchString(user.Username) {
+		if user != nil {
+			logger.SysLog(fmt.Sprintf("[dongbuddy-recover] reject username=%s phone=%s install=%s", user.Username, maskPhone(payload.Phone), payload.InstallId))
+		}
+		notFound()
+		return
+	}
+	// Requirement B: a disabled account must not be adoptable.
+	if user.Status != model.UserStatusEnabled {
+		logger.SysLog(fmt.Sprintf("[dongbuddy-recover] reject disabled user=%s phone=%s install=%s", user.Username, maskPhone(payload.Phone), payload.InstallId))
+		notFound()
+		return
+	}
+
+	if err := model.EnsureUserAccessToken(user); err != nil {
+		internalError("ensure access token failed", err)
+		return
+	}
+
+	token, err := model.GetUserTokenByName(user.Id, dongbuddyDefaultTokenName)
+	if err != nil {
+		internalError("token lookup failed", err)
+		return
+	}
+	now := helper.GetTimestamp()
+	// Requirement C: a token that is not enabled or has expired counts as
+	// missing. Minting a new row leaves any held credential untouched, so
+	// INV-1 is preserved.
+	dead := token == nil ||
+		token.Status != model.TokenStatusEnabled ||
+		(token.ExpiredTime != -1 && token.ExpiredTime < now)
+	if dead {
+		token = &model.Token{
+			UserId:         user.Id,
+			Name:           dongbuddyDefaultTokenName,
+			Key:            "sk-" + random.GenerateKey(),
+			Status:         model.TokenStatusEnabled,
+			CreatedTime:    now,
+			AccessedTime:   now,
+			ExpiredTime:    -1,
+			RemainQuota:    0,
+			UnlimitedQuota: true,
+		}
+		if err := token.Insert(); err != nil {
+			internalError("mint token failed", err)
+			return
+		}
+	}
+
+	logger.SysLog(fmt.Sprintf("[dongbuddy-recover] phone=%s user=%s install=%s", maskPhone(payload.Phone), user.Username, payload.InstallId))
+	// Requirement F: build data by explicitly picking id/username/group — never
+	// serialize the whole User (which would carry the password hash / INV-4).
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"message": "",
+		"data": gin.H{
+			"found": true,
+			"user": gin.H{
+				"id":       user.Id,
+				"username": user.Username,
+				"group":    user.Group,
+			},
+			"accessToken": user.AccessToken,
+			"apiKey":      token.Key,
+		},
+	})
 }
