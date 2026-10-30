@@ -98,7 +98,15 @@ var AutomaticEnableChannelEnabled = false
 var QuotaRemindThreshold int64 = 1000
 var PreConsumedQuota int64 = 500
 var ApproximateTokenEnabled = false
-var RetryTimes = 0
+
+// RetryTimes is the number of FAILOVER attempts when the selected channel's
+// upstream returns a retryable error (5xx / 429). Each retry deliberately
+// picks a DIFFERENT channel — every previously failed channel id is excluded
+// from the selection — so a dead channel is never retried. The default used
+// to be 0 (= no failover at all): a single broken channel surfaced straight
+// to the client (e.g. HTTP 503) even while sibling channels were healthy.
+// Override with the RETRY_TIMES env var or the admin-UI option.
+var RetryTimes = env.Int("RETRY_TIMES", 3)
 
 var RootUserEmail = ""
 

@@ -56,7 +56,12 @@ func Relay(c *gin.Context) {
 		monitor.Emit(channelId, true)
 		return
 	}
-	lastFailedChannelId := channelId
+	// Every channel that failed THIS request. Passed to the selection below so
+	// each retry lands on a channel that has not been tried yet — the old
+	// `if channel.Id == lastFailedChannelId { continue }` guard both wasted a
+	// retry attempt and only remembered the LAST failure, so with two+ dead
+	// channels the loop could ping-pong between them until retries ran out.
+	failedChannelIds := []int{channelId}
 	channelName := c.GetString(ctxkey.ChannelName)
 	group := c.GetString(ctxkey.Group)
 	originalModel := c.GetString(ctxkey.OriginalModel)
@@ -68,15 +73,14 @@ func Relay(c *gin.Context) {
 		retryTimes = 0
 	}
 	for i := retryTimes; i > 0; i-- {
-		channel, err := dbmodel.CacheGetRandomSatisfiedChannel(group, originalModel, i != retryTimes)
+		channel, err := dbmodel.CacheGetRandomSatisfiedChannel(group, originalModel, i != retryTimes, failedChannelIds...)
 		if err != nil {
-			logger.Errorf(ctx, "CacheGetRandomSatisfiedChannel failed: %+v", err)
+			// No untried channel left for this group+model — stop early and
+			// surface the last upstream error instead of spinning.
+			logger.Errorf(ctx, "CacheGetRandomSatisfiedChannel failed (no more channels to try): %+v", err)
 			break
 		}
 		logger.Infof(ctx, "using channel #%d to retry (remain times %d)", channel.Id, i)
-		if channel.Id == lastFailedChannelId {
-			continue
-		}
 		middleware.SetupContextForSelectedChannel(c, channel, originalModel)
 		requestBody, err := common.GetRequestBody(c)
 		c.Request.Body = io.NopCloser(bytes.NewBuffer(requestBody))
@@ -85,9 +89,13 @@ func Relay(c *gin.Context) {
 			return
 		}
 		channelId := c.GetInt(ctxkey.ChannelId)
-		lastFailedChannelId = channelId
+		failedChannelIds = append(failedChannelIds, channelId)
 		channelName := c.GetString(ctxkey.ChannelName)
 		go processChannelRelayError(ctx, userId, channelId, channelName, *bizErr)
+		if !shouldRetry(c, bizErr.StatusCode) {
+			logger.Errorf(ctx, "relay error happen, status code is %d, won't retry in this case", bizErr.StatusCode)
+			break
+		}
 	}
 	if bizErr != nil {
 		if bizErr.StatusCode == http.StatusTooManyRequests {

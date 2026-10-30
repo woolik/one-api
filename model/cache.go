@@ -224,13 +224,30 @@ func SyncChannelCache(frequency int) {
 	}
 }
 
-func CacheGetRandomSatisfiedChannel(group string, model string, ignoreFirstPriority bool) (*Channel, error) {
+// CacheGetRandomSatisfiedChannel picks a channel serving group+model.
+// excludeChannelIds lets the relay retry loop drop channels that already
+// failed THIS request, so a retry always lands on a different channel
+// instead of re-rolling the dead one (and burning a retry on the skip).
+func CacheGetRandomSatisfiedChannel(group string, model string, ignoreFirstPriority bool, excludeChannelIds ...int) (*Channel, error) {
 	if !config.MemoryCacheEnabled {
-		return GetRandomSatisfiedChannel(group, model, ignoreFirstPriority)
+		return GetRandomSatisfiedChannel(group, model, ignoreFirstPriority, excludeChannelIds...)
 	}
 	channelSyncLock.RLock()
 	defer channelSyncLock.RUnlock()
 	channels := group2model2channels[group][model]
+	if len(excludeChannelIds) > 0 {
+		excluded := make(map[int]bool, len(excludeChannelIds))
+		for _, id := range excludeChannelIds {
+			excluded[id] = true
+		}
+		filtered := make([]*Channel, 0, len(channels))
+		for _, channel := range channels {
+			if !excluded[channel.Id] {
+				filtered = append(filtered, channel)
+			}
+		}
+		channels = filtered
+	}
 	if len(channels) == 0 {
 		return nil, errors.New("channel not found")
 	}
