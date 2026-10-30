@@ -38,6 +38,14 @@ type DongbuddyTicketPayload struct {
 	Exp       int64  `json:"exp"`
 }
 
+// dongbuddyMaxTicketLifetimeSeconds is the defense-in-depth cap on
+// exp - iat. The client contract fixes exp = iat + 90; the nonce replay
+// guard's sweep window (dongbuddyNonceTTLSeconds) is sized as 2x that
+// lifetime. A secret holder signing an over-long ticket would outlive the
+// nonce sweep window and could replay it after the nonce entry is gone, so
+// any lifetime beyond the contracted cap is rejected outright.
+const dongbuddyMaxTicketLifetimeSeconds = int64(90)
+
 // verifyDongbuddyTicket checks the HMAC signature and expiry of a ticket.
 // secrets is [current, previous] for key rotation; empty entries are skipped.
 // nowUnix is injected by the caller — this function never reads the wall clock.
@@ -78,6 +86,11 @@ func verifyDongbuddyTicket(ticket string, secrets []string, nowUnix int64) (*Don
 	var payload DongbuddyTicketPayload
 	if err := json.Unmarshal(payloadJson, &payload); err != nil {
 		return nil, fmt.Errorf("dongbuddy ticket: bad payload json: %w", err)
+	}
+	// Lifetime cap (see dongbuddyMaxTicketLifetimeSeconds): reject over-long
+	// tickets even while they are still within their expiry window.
+	if payload.Exp-payload.Iat > dongbuddyMaxTicketLifetimeSeconds {
+		return nil, errors.New("dongbuddy ticket: lifetime exceeds 90s")
 	}
 	if payload.Exp <= nowUnix {
 		return nil, errors.New("dongbuddy ticket: expired")

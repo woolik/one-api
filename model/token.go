@@ -75,8 +75,12 @@ func GetUserTokenByName(userId int, name string, nowUnix int64) (*Token, error) 
 	// Order() only accepts a raw string here, and the repo already relies on raw
 	// comma-bearing Order strings (see GetAllUserTokens: "unlimited_quota desc,
 	// remain_quota desc").
+	// Liveness uses expired_time >= nowUnix (not >), so a row whose
+	// expired_time is exactly now still counts as live — byte-for-byte the same
+	// boundary semantics as the recover handler's dead check (ExpiredTime <
+	// now) in controller/dongbuddy.go. expired == now is live on both sides.
 	liveFirst := fmt.Sprintf(
-		"CASE WHEN status = %d AND (expired_time = -1 OR expired_time > %d) THEN 0 ELSE 1 END, id ASC",
+		"CASE WHEN status = %d AND (expired_time = -1 OR expired_time >= %d) THEN 0 ELSE 1 END, id ASC",
 		TokenStatusEnabled, nowUnix)
 	err := DB.Where("user_id = ? AND name = ?", userId, name).
 		Order(liveFirst).First(&token).Error

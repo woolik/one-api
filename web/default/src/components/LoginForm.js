@@ -149,7 +149,6 @@ const LoginForm = () => {
                 {t('auth.login.button')}
               </Button>
             </Form>
-
             {(status.github_oauth ||
               status.wechat_login ||
               status.lark_client_id) && (

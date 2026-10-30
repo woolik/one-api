@@ -1,6 +1,12 @@
 package controller
 
-import "testing"
+import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"testing"
+)
 
 // Shared cross-repo test vectors, locked byte-for-byte with the kunbuddy-ultra
 // TypeScript client (wire contract: ticket = base64url(payloadJson) + "." +
@@ -11,6 +17,22 @@ const (
 	testPayloadSegment = "eyJwaG9uZSI6Iis4NjEzNzExMTEyMjIyIiwiaW5zdGFsbElkIjoiMTExMTExMTEtMjIyMi0zMzMzLTQ0NDQtNTU1NTU1NTU1NTU1Iiwibm9uY2UiOiJmaXhlZC1ub25jZS0xIiwiaWF0IjoxNzYxODAwMDAwLCJleHAiOjE3NjE4MDAwOTB9"
 	testSigSegment     = "0ZjlDRFPpvy-gMm4KAAfi2Pg0skZ-e0cLPM3fHH9RbA"
 )
+
+// signTestTicket builds a ticket from an arbitrary payload with the shared
+// test secret. Used for lifetime-boundary cases the shared vector cannot
+// express (its iat/exp are pinned by the cross-repo contract). Marshal order
+// follows the struct field order, which is the locked wire field order.
+func signTestTicket(t *testing.T, payload DongbuddyTicketPayload) string {
+	t.Helper()
+	payloadJson, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatalf("marshal payload: %v", err)
+	}
+	payloadSegment := base64.RawURLEncoding.EncodeToString(payloadJson)
+	mac := hmac.New(sha256.New, []byte(testRecoverSecret))
+	mac.Write([]byte(payloadSegment))
+	return payloadSegment + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+}
 
 func TestVerifyDongbuddyTicket_ValidSharedVector(t *testing.T) {
 	ticket := testPayloadSegment + "." + testSigSegment
@@ -40,6 +62,44 @@ func TestVerifyDongbuddyTicket_Expired(t *testing.T) {
 	// exp = 1761800090; exp <= nowUnix must be rejected.
 	if _, err := verifyDongbuddyTicket(ticket, []string{testRecoverSecret}, 1761800091); err == nil {
 		t.Fatal("expected error for expired ticket, got nil")
+	}
+}
+
+// TestVerifyDongbuddyTicket_ExpExactBoundary pins the equality branch of
+// payload.Exp <= nowUnix: the shared vector (exp = 1761800090) at
+// nowUnix == exp exactly must already be rejected — the ticket is dead the
+// instant its expiry second arrives, not one second later.
+func TestVerifyDongbuddyTicket_ExpExactBoundary(t *testing.T) {
+	ticket := testPayloadSegment + "." + testSigSegment
+	if _, err := verifyDongbuddyTicket(ticket, []string{testRecoverSecret}, 1761800090); err == nil {
+		t.Fatal("expected error when nowUnix == exp exactly, got nil")
+	}
+}
+
+// TestVerifyDongbuddyTicket_LifetimeCap pins the defense-in-depth lifetime
+// check (exp - iat <= 90): a secret holder must not be able to sign an
+// over-long ticket that outlives the nonce replay-sweep window.
+func TestVerifyDongbuddyTicket_LifetimeCap(t *testing.T) {
+	base := DongbuddyTicketPayload{
+		Phone:     "+8613711112222",
+		InstallId: "11111111-2222-3333-4444-555555555555",
+		Nonce:     "lifetime-nonce",
+		Iat:       1761800000,
+	}
+
+	// exp = iat + 91 exceeds the contracted 90s lifetime: must be rejected
+	// even though it is not yet expired at nowUnix.
+	over := base
+	over.Exp = base.Iat + 91
+	if _, err := verifyDongbuddyTicket(signTestTicket(t, over), []string{testRecoverSecret}, 1761800050); err == nil {
+		t.Fatal("expected error for lifetime 91s > 90s cap, got nil")
+	}
+
+	// exp = iat + 90 is exactly the contracted lifetime: must verify.
+	exact := base
+	exact.Exp = base.Iat + 90
+	if _, err := verifyDongbuddyTicket(signTestTicket(t, exact), []string{testRecoverSecret}, 1761800050); err != nil {
+		t.Fatalf("expected lifetime == 90s to verify, got error: %v", err)
 	}
 }
 
