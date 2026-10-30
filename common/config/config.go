@@ -172,3 +172,8 @@ var UserContentRequestTimeout = env.Int("USER_CONTENT_REQUEST_TIMEOUT", 30)
 
 var EnforceIncludeUsage = env.Bool("ENFORCE_INCLUDE_USAGE", false)
 var TestPrompt = env.String("TEST_PROMPT", "Output only your specific model name with no additional text.")
+
+// Dongbuddy cross-device phone token sync: HMAC secret for recover tickets.
+// PREVIOUS holds the old key during rotation and may be empty.
+var DongbuddyRecoverSecret = env.String("DONGBUDDY_RECOVER_SECRET", "")
+var DongbuddyRecoverSecretPrevious = env.String("DONGBUDDY_RECOVER_SECRET_PREVIOUS", "")
