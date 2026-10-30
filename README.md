@@ -486,6 +486,28 @@ https://openai.justsong.cn
 烧 nonce（单次使用）、按手机号定位 `kb-` 前缀的托管账号并原样返回其 access_token 与 `kunbuddy-default`
 sk- 令牌（幂等，从不轮换既有凭据）。实现见 `controller/dongbuddy.go`。
 
+### 匹配键 = Phone 专列（不再匹配 display_name）
+
+recover 的手机号匹配键是 User 表的 **Phone 专列**（`phone` 列），**不是** `display_name`。原因：注册是
+开放的、`display_name` 是用户可自助编辑的标签（`UpdateSelf` 无 ticket 认证），早期用 `display_name` 匹配
+时，陌生人可抢注一个 `kb-` 用户名、把受害者手机号写进 `display_name`，从而被 recover 收养（抢注收养漏洞）。
+Phone 专列只能经 **ticket 认证的 `link-phone` 端点**写入——代码层无任何其他写入点（`User.Update` /
+`User.Delete` 均 `Omit("phone")`，注册/管理员建号也不落 phone），可用 `grep -rn '"phone"' model/ controller/`
+自查。`display_name` 降级为纯管理员可见标签（link-phone 会双写一份便于后台辨认，但不再是匹配键）。
+**存量影响**：升级前用 `display_name` 存手机号、升级后未补跑 link-phone 的账号，Phone 列为空，recover 将
+找不到（`found:false`）——需引导用户走一次 link-phone 重新断言手机号所有权。
+
+### link-phone 端点
+
+`POST /api/dongbuddy/link-phone`：客户端在短信断言手机号所有权后，用**同一共享密钥**签出同款 ticket 调用本
+端点，把手机号写进 Phone 专列。它复用 recover 的完整前置链（双钥门 503 → 验签含 iat 上界 → 烧 nonce 单次
+→ per-phone 限流，超限统一 401），随后按 `installId` 派生托管账号用户名
+（`kb-` + 去连字符转小写后前 8 位，与客户端 `installId.ts` 的 `toUsername` 逐字同款），过形态门
+`^kb-[0-9a-f]{8}$`，校验账号存在且启用，再查手机号是否已被**他人**占用（冲突门，不限 `kb-`）。响应信封
+`{success:true, data:{linked:true}}`；业务拒绝均 HTTP 200 + `{linked:false, reason}`，reason 为
+`no_account`（派生名非法/账号不存在/账号禁用）或 `already_linked`（手机号已属他人）。审计行前缀
+`[dongbuddy-link]`，手机号掩码，绝不打凭证值。
+
 ### 密钥生成与下发
 
 + 两个环境变量构成双钥槽：`DONGBUDDY_RECOVER_SECRET`（当前钥）与 `DONGBUDDY_RECOVER_SECRET_PREVIOUS`
@@ -520,5 +542,5 @@ sk- 令牌（幂等，从不轮换既有凭据）。实现见 `controller/dongbu
   5 次/1200 秒窗口；超限与验签失败返回同一个统一 401 `invalid ticket`（不给探测者新 oracle）。
 + nonce 与手机号限流均为**进程内存**存储，按单副本部署假设设计；启用 Redis 的多副本部署会在
   首次请求时打一条 `[dongbuddy-recover] WARNING` 日志提示该假设失效（请求轮转会绕过两个守卫）。
-+ 审计行统一 `[dongbuddy-recover]` 前缀，手机号一律掩码（前 3 后 4），凭据值不落日志
-  （DB 重复键错误里的值回显也会被 `<redacted>` 抹除）。
++ 审计行前缀：recover 用 `[dongbuddy-recover]`、link-phone 用 `[dongbuddy-link]`，手机号一律掩码
+  （前 3 后 4），凭据值不落日志（DB 重复键错误里的值回显也会被 `<redacted>` 抹除）。

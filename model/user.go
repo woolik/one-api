@@ -32,10 +32,20 @@ const (
 // User if you add sensitive fields, don't forget to clean them in setupLogin function.
 // Otherwise, the sensitive information will be saved on local storage in plain text!
 type User struct {
-	Id               int    `json:"id"`
-	Username         string `json:"username" gorm:"unique;index" validate:"max=12"`
-	Password         string `json:"password" gorm:"not null;" validate:"min=8,max=20"`
-	DisplayName      string `json:"display_name" gorm:"index" validate:"max=20"`
+	Id          int    `json:"id"`
+	Username    string `json:"username" gorm:"unique;index" validate:"max=12"`
+	Password    string `json:"password" gorm:"not null;" validate:"min=8,max=20"`
+	DisplayName string `json:"display_name" gorm:"index" validate:"max=20"`
+	// Phone is the Dongbuddy recover match key (Phone 专列红线). It is a
+	// dedicated column, NOT display_name: display_name is an open, user-
+	// editable label (UpdateSelf writes it with no authentication beyond the
+	// logged-in session), so matching recover on it let any stranger squat a
+	// kb- username with a victim's phone in display_name and be adopted. Phone
+	// may ONLY be written through LinkDongbuddyPhone, which is reached
+	// exclusively via the ticket-authenticated link-phone endpoint (SMS-asserted
+	// ownership). No other code path may set it — verify with:
+	//   grep -rn '"phone"' model/ controller/ | grep -v _test
+	Phone            string `json:"phone" gorm:"index;type:varchar(20);default:''"`
 	Role             int    `json:"role" gorm:"type:int;default:1"`   // admin, util
 	Status           int    `json:"status" gorm:"type:int;default:1"` // enabled, disabled
 	Email            string `json:"email" gorm:"index" validate:"max=50"`
@@ -177,7 +187,12 @@ func (user *User) Update(updatePassword bool) error {
 	} else if user.Status == UserStatusEnabled {
 		blacklist.UnbanUser(user.Id)
 	}
-	err = DB.Model(user).Updates(user).Error
+	// Phone 专列 redline: User.Phone is written ONLY by LinkDongbuddyPhone
+	// (ticket-authenticated link-phone). Update is the shared chokepoint for
+	// every admin/self update (UpdateUser decodes a full model.User from the
+	// request body), so Omit("phone") here guarantees no JSON body carrying
+	// "phone" can ever write the recover match key through struct reflection.
+	err = DB.Model(user).Omit("phone").Updates(user).Error
 	return err
 }
 
@@ -188,7 +203,9 @@ func (user *User) Delete() error {
 	blacklist.BanUser(user.Id)
 	user.Username = fmt.Sprintf("deleted_%s", random.GetUUID())
 	user.Status = UserStatusDeleted
-	err := DB.Model(user).Updates(user).Error
+	// Omit phone for the same redline as Update: LinkDongbuddyPhone is the sole
+	// writer of the Phone 专列, so soft-delete must not touch it either.
+	err := DB.Model(user).Omit("phone").Updates(user).Error
 	return err
 }
 
@@ -453,24 +470,35 @@ func GetUsernameById(id int) (username string) {
 }
 
 // GetDongbuddyUserCandidatesByPhone returns the managed-account candidates for
-// a phone number, earliest registered first: display_name holds the phone (this
-// fork's User has no phone column) AND username carries the kb- prefix, capped
-// at limit rows. The kb- filter is a security redline — without it a stranger
-// who happens to set the same display name would be adopted. Returning the
-// whole (bounded) candidate list instead of only the first row is what lets the
-// recover handler SKIP an illegal-shape squat row (LIKE 'kb-%' matches e.g.
-// kb-ZZZZZZZZ) and continue to the canonical account behind it, instead of
-// letting a squatted registration permanently shadow it (final-review
-// Important #3). No rows is (empty slice, nil) — never (nil, nil) — so callers
-// need no nil guard; a real DB failure is the only error path.
+// a phone number, earliest registered first: the Phone 专列 holds the phone
+// (Task 5 migrated the match key off display_name — display_name is an open,
+// user-editable label and let strangers squat a victim's phone) AND username
+// carries the kb- prefix, capped at limit rows. The kb- filter is a security
+// redline — without it a stranger who happens to link the same phone would be
+// adopted. Returning the whole (bounded) candidate list instead of only the
+// first row is what lets the recover handler SKIP an illegal-shape squat row
+// (LIKE 'kb-%' matches e.g. kb-ZZZZZZZZ) and continue to the canonical account
+// behind it, instead of letting a squatted registration permanently shadow it
+// (final-review Important #3). No rows is (empty slice, nil) — never (nil, nil)
+// — so callers need no nil guard; a real DB failure is the only error path.
 // password is omitted like every other outbound read here (GetAllUsers,
 // SearchUsers): the recover handler has no use for the hash and must not be
 // able to serialize one. access_token is deliberately KEPT — omitting it would
 // make EnsureUserAccessToken regenerate a live token.
 func GetDongbuddyUserCandidatesByPhone(phone string, limit int) ([]*User, error) {
+	// HARD GUARD (must never be removed): the Phone column defaults to '' so
+	// EVERY unlinked account carries phone=''. Without this short-circuit a
+	// ticket bearing an empty phone — signable by any client, since the recover
+	// secret ships to all installs — would match the whole unlinked kb- table
+	// (id ASC, capped) and hand the earliest managed account's credentials to a
+	// non-owner. A legitimate phone is always non-empty, so real flows are
+	// unaffected; this only closes the default-'' mass-match hole.
+	if phone == "" {
+		return []*User{}, nil
+	}
 	var users []*User
 	err := DB.Omit("password").
-		Where("display_name = ? AND username LIKE ?", phone, "kb-%").
+		Where("phone = ? AND username LIKE ?", phone, "kb-%").
 		Order("id asc").Limit(limit).Find(&users).Error
 	if err != nil {
 		return nil, err
@@ -479,6 +507,54 @@ func GetDongbuddyUserCandidatesByPhone(phone string, limit int) ([]*User, error)
 		users = []*User{}
 	}
 	return users, nil
+}
+
+// LinkDongbuddyPhone is the SOLE writer of the User.Phone 专列 (redline). It is
+// reached only from the ticket-authenticated link-phone endpoint, after SMS-
+// asserted ownership of the phone has been verified — grep '"phone"' across
+// model/ and controller/ to confirm no other write site exists. It double-writes
+// display_name so admins still see the phone as a human label, but display_name
+// is no longer a match key anywhere. Idempotent: re-linking the same user to the
+// same phone writes identical values (no error, no churn). Updates takes a map
+// so a zero-ish value would still be written verbatim (not skipped as a GORM
+// zero-value); phone is always non-empty here (the handler rejects empty).
+func LinkDongbuddyPhone(userId int, phone string) error {
+	return DB.Model(&User{}).Where("id = ?", userId).
+		Updates(map[string]interface{}{"phone": phone, "display_name": phone}).Error
+}
+
+// GetDongbuddyUserByUsername returns the user with the exact username, or
+// (nil, nil) when no such user exists — the not-found case is NOT an error, so
+// the link-phone handler answers no_account instead of an internal error.
+// Password is omitted like every other outbound read (INV-4).
+func GetDongbuddyUserByUsername(username string) (*User, error) {
+	var user User
+	err := DB.Omit("password").Where("username = ?", username).First(&user).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &user, nil
+}
+
+// DongbuddyPhoneLinkedToOther reports whether `phone` is already linked to a
+// DIFFERENT user id. The conflict gate is not limited to kb- managed accounts:
+// a phone may belong to exactly one account, so any other holder (managed or
+// not) is a conflict. An empty phone is never a conflict — it is the unlinked
+// default and matching it would flag every unlinked row (the handler rejects
+// empty phones before reaching here anyway).
+func DongbuddyPhoneLinkedToOther(phone string, userId int) (bool, error) {
+	if phone == "" {
+		return false, nil
+	}
+	var count int64
+	err := DB.Model(&User{}).Where("phone = ? AND id != ?", phone, userId).Count(&count).Error
+	if err != nil {
+		return false, err
+	}
+	return count > 0, nil
 }
 
 // EnsureUserAccessToken gives a user a system-management access token only if

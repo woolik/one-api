@@ -251,9 +251,137 @@ func maskPhone(phone string) string {
 	return phone[:3] + "****" + phone[len(phone)-4:]
 }
 
+// dongbuddyDeriveUsername maps an installId to its managed-account username
+// using the CROSS-REPO CONTRACT, byte-for-byte identical to the kunbuddy-ultra
+// client's installId.ts toUsername (`kb-${installId.replace(/-/g,"").slice(0,8)}`
+// — a UUID is naturally lowercase, so the client needs no ToLower; the server
+// adds ToLower to stay correct for any casing). Derivation: strip dashes →
+// lowercase → first 8 chars → "kb-" prefix. A stripped value shorter than 8
+// chars cannot form a username (the [:8] slice would panic) → not ok. The caller
+// still runs the shape gate ^kb-[0-9a-f]{8}$ on the result, so a derivation from
+// non-hex chars (e.g. "zzzz…") is rejected there.
+func dongbuddyDeriveUsername(installId string) (string, bool) {
+	stripped := strings.ToLower(strings.ReplaceAll(installId, "-", ""))
+	if len(stripped) < 8 {
+		return "", false
+	}
+	return "kb-" + stripped[:8], true
+}
+
+// DongbuddyLinkPhone handles POST /api/dongbuddy/link-phone: the SMS-asserted
+// phone-ownership link that is the SOLE writer of the User.Phone 专列. It reuses
+// recover's entire front chain — secret dual-key gate (503) → body.ticket →
+// verifyDongbuddyTicket (incl. iat upper bound) → consumeDongbuddyNonce (single
+// use) → per-phone rate-limit gate (over-limit is the SAME uniform 401 as a
+// ticket failure, no new oracle) — then derives the username from installId,
+// gates it, checks the account and the phone-conflict, and links. Business
+// rejections answer HTTP 200 with {linked:false, reason} (no_account /
+// already_linked); only a real DB failure uses the success:false envelope.
+func DongbuddyLinkPhone(c *gin.Context) {
+	warnIfDongbuddyStoresAssumeSingleReplica()
+
+	current := config.DongbuddyRecoverSecret
+	previous := config.DongbuddyRecoverSecretPrevious
+	if current == "" && previous == "" {
+		c.JSON(http.StatusServiceUnavailable, gin.H{
+			"success": false,
+			"message": "dongbuddy recover not configured",
+		})
+		return
+	}
+
+	var body struct {
+		Ticket string `json:"ticket"`
+	}
+	if err := c.ShouldBindJSON(&body); err != nil {
+		c.JSON(http.StatusUnauthorized, gin.H{"success": false, "message": "invalid ticket"})
+		return
+	}
+
+	payload, err := verifyDongbuddyTicket(body.Ticket, []string{current, previous}, dongbuddyNowUnix())
+	if err != nil {
+		// Uniform 401 regardless of cause — no oracle for probing.
+		c.JSON(http.StatusUnauthorized, gin.H{"success": false, "message": "invalid ticket"})
+		return
+	}
+	if !consumeDongbuddyNonce(payload.Nonce, dongbuddyNowUnix()) {
+		logger.SysLog(fmt.Sprintf("[dongbuddy-link] reject replay phone=%s install=%s", maskPhone(payload.Phone), payload.InstallId))
+		c.JSON(http.StatusUnauthorized, gin.H{"success": false, "message": "invalid ticket"})
+		return
+	}
+	// Per-phone quota gate, reused verbatim from recover (spec §6 second
+	// dimension). Over-limit yields the SAME uniform 401 body — deliberately no
+	// distinct "rate limited" message.
+	if !consumeDongbuddyPhoneQuota(payload.Phone, dongbuddyNowUnix()) {
+		logger.SysLog(fmt.Sprintf("[dongbuddy-link] rate limit phone=%s install=%s", maskPhone(payload.Phone), payload.InstallId))
+		c.JSON(http.StatusUnauthorized, gin.H{"success": false, "message": "invalid ticket"})
+		return
+	}
+
+	// Past here the request is authenticated; business outcomes are 200 + reason.
+	deny := func(reason string) {
+		c.JSON(http.StatusOK, gin.H{"success": true, "message": "", "data": gin.H{"linked": false, "reason": reason}})
+	}
+	internalError := func(what string, err error) {
+		logger.SysError("[dongbuddy-link] " + what + ": " + redactDuplicateEntryValue(err.Error()))
+		c.JSON(http.StatusOK, gin.H{"success": false, "message": "internal error"})
+	}
+
+	// Defensive: an empty phone would match the default-'' Phone column of every
+	// unlinked account in both the conflict gate and recover candidates. A
+	// legitimate SMS-asserted phone is never empty; reject it as no_account
+	// (no new oracle) rather than risk a mass-match link.
+	if payload.Phone == "" {
+		logger.SysLog(fmt.Sprintf("[dongbuddy-link] no_account empty-phone install=%s", payload.InstallId))
+		deny("no_account")
+		return
+	}
+
+	// installId → username (cross-repo contract), then the shape gate.
+	username, ok := dongbuddyDeriveUsername(payload.InstallId)
+	if !ok || !dongbuddyUsernameRe.MatchString(username) {
+		logger.SysLog(fmt.Sprintf("[dongbuddy-link] no_account bad-username install=%s phone=%s", payload.InstallId, maskPhone(payload.Phone)))
+		deny("no_account")
+		return
+	}
+
+	user, err := model.GetDongbuddyUserByUsername(username)
+	if err != nil {
+		internalError("lookup user failed", err)
+		return
+	}
+	if user == nil || user.Status != model.UserStatusEnabled {
+		logger.SysLog(fmt.Sprintf("[dongbuddy-link] no_account username=%s phone=%s install=%s", username, maskPhone(payload.Phone), payload.InstallId))
+		deny("no_account")
+		return
+	}
+
+	// Conflict gate: the phone may belong to exactly one account. An existing
+	// link to ANY other user (not just kb-) blocks this one.
+	linkedToOther, err := model.DongbuddyPhoneLinkedToOther(payload.Phone, user.Id)
+	if err != nil {
+		internalError("conflict check failed", err)
+		return
+	}
+	if linkedToOther {
+		logger.SysLog(fmt.Sprintf("[dongbuddy-link] already_linked username=%s phone=%s install=%s", username, maskPhone(payload.Phone), payload.InstallId))
+		deny("already_linked")
+		return
+	}
+
+	if err := model.LinkDongbuddyPhone(user.Id, payload.Phone); err != nil {
+		internalError("link failed", err)
+		return
+	}
+	logger.SysLog(fmt.Sprintf("[dongbuddy-link] linked username=%s phone=%s install=%s", username, maskPhone(payload.Phone), payload.InstallId))
+	c.JSON(http.StatusOK, gin.H{"success": true, "message": "", "data": gin.H{"linked": true}})
+}
+
 // DongbuddyRecover handles POST /api/dongbuddy/recover: it verifies the HMAC
-// ticket, then adopts the earliest kb- managed account whose display_name
-// holds the phone, returning its username/group/access_token/sk- key. It is
+// ticket, then adopts the earliest kb- managed account whose Phone 专列 holds
+// the phone (link-phone is the sole writer of that column, so adoption can no
+// longer be squatted via an open display_name edit), returning its
+// username/group/access_token/sk- key. It is
 // idempotent (INV-1): it never resets a password nor rotates a live
 // access_token or sk- key; EnsureUserAccessToken (only when empty) and minting
 // a fresh kunbuddy-default token (only when missing or dead) are the sole

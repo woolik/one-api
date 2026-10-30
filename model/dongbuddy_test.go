@@ -46,12 +46,15 @@ func setupDongbuddyTestDB(t *testing.T) {
 }
 
 // fixtureUser creates a user via DB.Create (bypassing User.Insert, which would
-// force-generate AccessToken/AffCode and record logs).
-func fixtureUser(t *testing.T, username string, displayName string, accessToken string) *User {
+// force-generate AccessToken/AffCode and record logs). The phone argument fills
+// the Phone 专列 (the recover match key as of Task 5), NOT display_name: the
+// candidates query matches on phone, so a fixture that only set display_name
+// would no longer be adoptable — that migration is the whole point of Task 5.
+func fixtureUser(t *testing.T, username string, phone string, accessToken string) *User {
 	t.Helper()
 	user := User{
 		Username:    username,
-		DisplayName: displayName,
+		Phone:       phone,
 		Password:    "hashed-" + username,
 		AccessToken: accessToken,
 		AffCode:     "aff-" + username,
@@ -95,11 +98,12 @@ func TestGetDongbuddyUserCandidatesByPhone_FiltersNonKbAndOrdersById(t *testing.
 	}
 }
 
-// TestGetDongbuddyUserCandidatesByPhone_DisplayNameExactMatch pins the equality
-// on display_name: a managed account whose display name merely STARTS WITH the
-// queried phone must not be a candidate (a prefix LIKE would hand out the wrong
-// account whenever one number is a prefix of another).
-func TestGetDongbuddyUserCandidatesByPhone_DisplayNameExactMatch(t *testing.T) {
+// TestGetDongbuddyUserCandidatesByPhone_PhoneExactMatch pins the equality on
+// the Phone 专列 (Task 5 migrated the match key from display_name to phone): a
+// managed account whose phone merely STARTS WITH the queried phone must not be a
+// candidate (a prefix LIKE would hand out the wrong account whenever one number
+// is a prefix of another).
+func TestGetDongbuddyUserCandidatesByPhone_PhoneExactMatch(t *testing.T) {
 	setupDongbuddyTestDB(t)
 	const phone = "+8613711112222"
 	// Registered first, so a prefix-matching query would include this one.
@@ -114,10 +118,42 @@ func TestGetDongbuddyUserCandidatesByPhone_DisplayNameExactMatch(t *testing.T) {
 		t.Fatalf("expected exactly candidate Id=%d, got %+v", want.Id, users)
 	}
 	if users[0].Id == longer.Id {
-		t.Error("display_name must match exactly: prefix-colliding account became a candidate")
+		t.Error("phone must match exactly: prefix-colliding account became a candidate")
 	}
-	if users[0].DisplayName != phone {
-		t.Errorf("expected display_name %q, got %q", phone, users[0].DisplayName)
+	if users[0].Phone != phone {
+		t.Errorf("expected phone %q, got %q", phone, users[0].Phone)
+	}
+}
+
+// TestGetDongbuddyUserCandidatesByPhone_DisplayNameOnlyNoLongerMatches is the
+// core Task 5 redline: after migrating the match key to the Phone 专列, a row
+// that carries the victim's phone ONLY in display_name (Phone column empty —
+// the shape an open-registration squatter can produce via UpdateSelf, with no
+// ticket) must NOT be a candidate. This is what closes the 抢注收养 hole.
+func TestGetDongbuddyUserCandidatesByPhone_DisplayNameOnlyNoLongerMatches(t *testing.T) {
+	setupDongbuddyTestDB(t)
+	const phone = "+8613711112222"
+	// Squatter: shape-legal kb- username, victim phone in display_name, Phone
+	// column left empty (never went through link-phone).
+	squatter := User{
+		Username:    "kb-abcdef01",
+		DisplayName: phone,
+		Phone:       "",
+		Password:    "hashed-squatter",
+		AccessToken: "at-squatter",
+		AffCode:     "aff-squatter",
+		Status:      UserStatusEnabled,
+	}
+	if err := DB.Create(&squatter).Error; err != nil {
+		t.Fatalf("create squatter: %v", err)
+	}
+
+	users, err := GetDongbuddyUserCandidatesByPhone(phone, 10)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(users) != 0 {
+		t.Fatalf("display_name-only row must not match the Phone 专列, got %d candidates: %+v", len(users), users)
 	}
 }
 
@@ -144,8 +180,8 @@ func TestGetDongbuddyUserCandidatesByPhone_OmitsPasswordKeepsAccessToken(t *test
 	if user.AccessToken != "at-kb-a" {
 		t.Errorf("access_token must stay loaded for INV-1, got %q", user.AccessToken)
 	}
-	if user.Username != "kb-aaaaaaaa" || user.DisplayName != phone {
-		t.Errorf("other columns must stay loaded, got username=%q display_name=%q", user.Username, user.DisplayName)
+	if user.Username != "kb-aaaaaaaa" || user.Phone != phone {
+		t.Errorf("other columns must stay loaded, got username=%q phone=%q", user.Username, user.Phone)
 	}
 }
 
@@ -410,5 +446,146 @@ func TestEnsureUserAccessToken(t *testing.T) {
 	}
 	if afterNoop.AccessToken != existing {
 		t.Errorf("INV-1 violated: db value changed to %q", afterNoop.AccessToken)
+	}
+}
+
+// TestLinkDongbuddyPhone_IdempotentAndDoubleWrite pins the two LinkDongbuddyPhone
+// contracts: (1) it writes BOTH the Phone 专列 (the recover match key) and
+// display_name (the admin-visible label) — the double-write; (2) re-linking the
+// same user to the same phone is idempotent (a second call leaves the row
+// byte-identical, no error, no churn).
+func TestLinkDongbuddyPhone_IdempotentAndDoubleWrite(t *testing.T) {
+	setupDongbuddyTestDB(t)
+	const phone = "+8613711112222"
+	// Phone column starts empty (never linked); display_name is an unrelated
+	// label so we can prove LinkDongbuddyPhone overwrites it.
+	user := fixtureUser(t, "kb-11111111", "", "at-link")
+	if err := DB.Model(user).Update("display_name", "old-label").Error; err != nil {
+		t.Fatalf("seed display_name: %v", err)
+	}
+
+	if err := LinkDongbuddyPhone(user.Id, phone); err != nil {
+		t.Fatalf("first link: %v", err)
+	}
+	var after1 User
+	if err := DB.First(&after1, user.Id).Error; err != nil {
+		t.Fatalf("reload after first link: %v", err)
+	}
+	if after1.Phone != phone {
+		t.Errorf("Phone 专列 not written: got %q, want %q", after1.Phone, phone)
+	}
+	if after1.DisplayName != phone {
+		t.Errorf("display_name double-write missing: got %q, want %q", after1.DisplayName, phone)
+	}
+
+	// Idempotent re-link: same user, same phone → no error, identical row.
+	if err := LinkDongbuddyPhone(user.Id, phone); err != nil {
+		t.Fatalf("second link: %v", err)
+	}
+	var after2 User
+	if err := DB.First(&after2, user.Id).Error; err != nil {
+		t.Fatalf("reload after second link: %v", err)
+	}
+	if after2.Phone != phone || after2.DisplayName != phone {
+		t.Errorf("idempotency violated: phone=%q display_name=%q after re-link", after2.Phone, after2.DisplayName)
+	}
+}
+
+// TestUserUpdate_OmitsPhone pins the Phone 专列 redline at the shared Update
+// chokepoint: admin UpdateUser decodes a FULL model.User from the request body,
+// so without the Omit("phone") guard a body carrying "phone" would overwrite the
+// recover match key via GORM struct reflection — an account-takeover vector that
+// the literal `"phone"` grep cannot see. Update must leave Phone untouched while
+// still writing ordinary labels like display_name. LinkDongbuddyPhone stays the
+// sole writer.
+func TestUserUpdate_OmitsPhone(t *testing.T) {
+	setupDongbuddyTestDB(t)
+	const phone = "+8613711112222"
+	user := fixtureUser(t, "kb-11111111", phone, "at-omit-phone")
+
+	// Simulate a decoded update struct attempting to overwrite the match key.
+	tamper := User{Id: user.Id, Username: "kb-11111111", DisplayName: "new-label", Phone: "+8619999999999", Status: UserStatusEnabled}
+	if err := tamper.Update(false); err != nil {
+		t.Fatalf("update: %v", err)
+	}
+	var reloaded User
+	if err := DB.First(&reloaded, user.Id).Error; err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	if reloaded.Phone != phone {
+		t.Errorf("Phone 专列 redline violated: Update wrote phone=%q, want unchanged %q", reloaded.Phone, phone)
+	}
+	if reloaded.DisplayName != "new-label" {
+		t.Errorf("ordinary display_name update must still work, got %q", reloaded.DisplayName)
+	}
+}
+
+// TestGetDongbuddyUserByUsername pins the (nil, nil) not-found contract the
+// link-phone handler relies on: an absent username is NOT an error, so the
+// handler answers no_account instead of a 500-flavoured internal error. Password
+// is omitted like every other outbound read.
+func TestGetDongbuddyUserByUsername(t *testing.T) {
+	setupDongbuddyTestDB(t)
+	want := fixtureUser(t, "kb-11111111", "+8613711112222", "at-byname")
+
+	got, err := GetDongbuddyUserByUsername("kb-11111111")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got == nil || got.Id != want.Id {
+		t.Fatalf("expected user Id=%d, got %+v", want.Id, got)
+	}
+	if got.Password != "" {
+		t.Errorf("password hash must not be loaded, got %q", got.Password)
+	}
+
+	missing, err := GetDongbuddyUserByUsername("kb-doesnot")
+	if err != nil {
+		t.Fatalf("not-found must be nil error, got %v", err)
+	}
+	if missing != nil {
+		t.Fatalf("expected nil user for absent username, got %+v", missing)
+	}
+}
+
+// TestDongbuddyPhoneLinkedToOther pins the conflict gate: it reports true when
+// ANOTHER user (any user, not limited to kb- managed accounts) already holds the
+// phone, and false for the owner's own row and for unclaimed phones.
+func TestDongbuddyPhoneLinkedToOther(t *testing.T) {
+	setupDongbuddyTestDB(t)
+	const phone = "+8613711112222"
+	owner := fixtureUser(t, "kb-11111111", phone, "at-owner")
+	// A non-kb account holding the same phone must also count as a conflict
+	// (the gate is not limited to managed accounts).
+	stranger := fixtureUser(t, "admin-x", phone, "at-stranger")
+
+	// From the owner's perspective the stranger is "another" holder → true.
+	other, err := DongbuddyPhoneLinkedToOther(phone, owner.Id)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !other {
+		t.Error("expected conflict=true when another user holds the phone")
+	}
+
+	// The stranger's own row must not conflict with itself → the only OTHER
+	// holder is owner, so still true; but a phone owned solely by self is false.
+	selfOnly := fixtureUser(t, "kb-22222222", "+8613799998888", "at-selfonly")
+	linked, err := DongbuddyPhoneLinkedToOther("+8613799998888", selfOnly.Id)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if linked {
+		t.Error("a phone held only by the queried user must not report a conflict")
+	}
+	_ = stranger
+
+	// An unclaimed phone reports no conflict.
+	free, err := DongbuddyPhoneLinkedToOther("+8613700001111", owner.Id)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if free {
+		t.Error("an unclaimed phone must not report a conflict")
 	}
 }

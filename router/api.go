@@ -31,6 +31,7 @@ func SetApiRouter(router *gin.Engine) {
 		apiRouter.GET("/oauth/email/bind", middleware.CriticalRateLimit(), middleware.UserAuth(), controller.EmailBind)
 		apiRouter.POST("/topup", middleware.AdminAuth(), controller.AdminTopUp)
 		apiRouter.POST("/dongbuddy/recover", middleware.CriticalRateLimit(), controller.DongbuddyRecover)
+		apiRouter.POST("/dongbuddy/link-phone", middleware.CriticalRateLimit(), controller.DongbuddyLinkPhone)
 
 		userRoute := apiRouter.Group("/user")
 		{

@@ -160,11 +160,13 @@ func postDongbuddyRecover(t *testing.T, ticket string) (*httptest.ResponseRecord
 // fixtureRecoverUser creates a user via DB.Create (bypassing User.Insert,
 // which would force-generate AccessToken/AffCode). AccessToken and AffCode
 // carry schema-level unique indexes: every fixture row needs distinct values.
+// The phone argument fills the Phone 专列 (Task 5's recover match key), NOT
+// display_name — recover no longer reads display_name.
 func fixtureRecoverUser(t *testing.T, username string, phone string, accessToken string, status int) *model.User {
 	t.Helper()
 	user := model.User{
 		Username:    username,
-		DisplayName: phone,
+		Phone:       phone,
 		Password:    "hashed-" + username,
 		AccessToken: accessToken,
 		AffCode:     "aff-" + username,
@@ -175,6 +177,65 @@ func fixtureRecoverUser(t *testing.T, username string, phone string, accessToken
 		t.Fatalf("create user %s: %v", username, err)
 	}
 	return &user
+}
+
+// vectorInstallId is the shared cross-repo test-vector installId; its first 8
+// hex chars are "11111111", so the derivation contract yields username
+// kb-11111111 (Task 5 test item 5).
+const vectorInstallId = "11111111-2222-3333-4444-555555555555"
+
+// signDongbuddyLinkTicketAt signs a link-phone ticket with an explicit installId
+// and iat, reusing the shared test secret (signTestTicket). The recover helper
+// hard-codes the vector installId; link-phone derives the username from it, so
+// these tests need to vary it (uppercase / too-short / illegal cases).
+func signDongbuddyLinkTicketAt(t *testing.T, phone string, installId string, nonce string, iat int64) string {
+	t.Helper()
+	return signTestTicket(t, DongbuddyTicketPayload{
+		Phone:     phone,
+		InstallId: installId,
+		Nonce:     nonce,
+		Iat:       iat,
+		Exp:       iat + 90,
+	})
+}
+
+func signDongbuddyLinkTicket(t *testing.T, phone string, installId string, nonce string) string {
+	t.Helper()
+	return signDongbuddyLinkTicketAt(t, phone, installId, nonce, time.Now().Unix())
+}
+
+// linkEnvelope mirrors the link-phone {success, message?, data?} wire shape.
+// Both linked:false reasons (no_account / already_linked) are HTTP 200, so the
+// tests assert on Data.Linked / Data.Reason rather than the status code.
+type linkEnvelope struct {
+	Success bool   `json:"success"`
+	Message string `json:"message"`
+	Data    struct {
+		Linked bool   `json:"linked"`
+		Reason string `json:"reason"`
+	} `json:"data"`
+}
+
+// postDongbuddyLinkPhone drives the bare link-phone handler (no rate-limit
+// middleware) via gin httptest and decodes the envelope.
+func postDongbuddyLinkPhone(t *testing.T, ticket string) (*httptest.ResponseRecorder, linkEnvelope) {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	router.POST("/api/dongbuddy/link-phone", DongbuddyLinkPhone)
+	body, err := json.Marshal(map[string]string{"ticket": ticket})
+	if err != nil {
+		t.Fatalf("marshal request: %v", err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/dongbuddy/link-phone", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	var env linkEnvelope
+	if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+		t.Fatalf("decode envelope (body=%s): %v", rec.Body.String(), err)
+	}
+	return rec, env
 }
 
 func fixtureRecoverToken(t *testing.T, userId int, key string, status int, expiredTime int64) {
@@ -572,5 +633,322 @@ func TestDongbuddyRecover_DisabledDoesNotFallThrough(t *testing.T) {
 	}
 	if strings.Contains(rec.Body.String(), bareFixtureKey) {
 		t.Errorf("later canonical account must not leak its key past the disabled stop, got %s", rec.Body.String())
+	}
+}
+
+// Task 5 抢注根治 (root-cause fix): before the Phone 专列, recover matched
+// display_name, which is an OPEN, user-editable label (register + UpdateSelf, no
+// ticket). An attacker could squat a shape-legal kb- username with the victim's
+// phone in display_name and be adopted by recover. Post-fix recover matches the
+// Phone column, writable ONLY via ticket-authenticated link-phone, so this squat
+// row (Phone empty) is never a candidate → found:false. The username is
+// deliberately shape-LEGAL so the test proves the Phone migration, not the
+// shape gate, is what blocks adoption.
+func TestDongbuddyRecover_DisplayNameSquatNoLongerAdopted(t *testing.T) {
+	setupDongbuddyHandlerTestDB(t)
+	setDongbuddySecrets(t)
+
+	squatter := model.User{
+		Username:    "kb-abcdef01",   // shape-legal: passes the format gate
+		DisplayName: testVectorPhone, // attacker-set label, NOT the match key anymore
+		Phone:       "",              // never linked via ticket → not adoptable
+		Password:    "hashed-squatter",
+		AccessToken: "at-squatter-rootfix",
+		AffCode:     "aff-squatter-rootfix",
+		Status:      model.UserStatusEnabled,
+		Group:       "default",
+	}
+	if err := model.DB.Create(&squatter).Error; err != nil {
+		t.Fatalf("create squatter: %v", err)
+	}
+	fixtureRecoverToken(t, squatter.Id, bareFixtureKey, model.TokenStatusEnabled, -1)
+
+	ticket := signDongbuddyTestTicket(t, testVectorPhone, "handler-nonce-displayname-squat")
+	rec, env := postDongbuddyRecover(t, ticket)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	if !env.Success || env.Data.Found {
+		t.Fatalf("success=%v found=%v, want true/false: display_name-only squat must not be adopted", env.Success, env.Data.Found)
+	}
+	if strings.Contains(rec.Body.String(), bareFixtureKey) {
+		t.Errorf("squatter key must not leak, got %s", rec.Body.String())
+	}
+}
+
+// Task 5 link-phone happy path: a ticket whose installId derives to an existing
+// enabled kb- account links the phone → {linked:true}, writing BOTH the Phone
+// 专列 and display_name (double-write).
+func TestDongbuddyLinkPhone_HappyPath(t *testing.T) {
+	setupDongbuddyHandlerTestDB(t)
+	setDongbuddySecrets(t)
+
+	// kb-11111111 is what the vector installId derives to; Phone starts empty.
+	user := fixtureRecoverUser(t, "kb-11111111", "", "at-link", model.UserStatusEnabled)
+
+	ticket := signDongbuddyLinkTicket(t, testVectorPhone, vectorInstallId, "link-nonce-happy")
+	rec, env := postDongbuddyLinkPhone(t, ticket)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if !env.Success {
+		t.Fatalf("success = false, want true (message=%q)", env.Message)
+	}
+	if !env.Data.Linked {
+		t.Fatalf("linked = false, want true (reason=%q)", env.Data.Reason)
+	}
+	var reloaded model.User
+	if err := model.DB.First(&reloaded, user.Id).Error; err != nil {
+		t.Fatalf("reload user: %v", err)
+	}
+	if reloaded.Phone != testVectorPhone {
+		t.Errorf("Phone 专列 not persisted: got %q, want %q", reloaded.Phone, testVectorPhone)
+	}
+	if reloaded.DisplayName != testVectorPhone {
+		t.Errorf("display_name double-write missing: got %q, want %q", reloaded.DisplayName, testVectorPhone)
+	}
+}
+
+// Task 5 link-phone idempotency: re-linking the SAME user to the SAME phone with
+// a fresh ticket (new nonce) answers linked:true again with no error.
+func TestDongbuddyLinkPhone_Idempotent(t *testing.T) {
+	setupDongbuddyHandlerTestDB(t)
+	setDongbuddySecrets(t)
+
+	user := fixtureRecoverUser(t, "kb-11111111", "", "at-link", model.UserStatusEnabled)
+
+	first := signDongbuddyLinkTicket(t, testVectorPhone, vectorInstallId, "link-nonce-idem-1")
+	if rec, env := postDongbuddyLinkPhone(t, first); rec.Code != http.StatusOK || !env.Data.Linked {
+		t.Fatalf("first link: status=%d linked=%v, want 200/true", rec.Code, env.Data.Linked)
+	}
+	second := signDongbuddyLinkTicket(t, testVectorPhone, vectorInstallId, "link-nonce-idem-2")
+	rec, env := postDongbuddyLinkPhone(t, second)
+	if rec.Code != http.StatusOK || !env.Data.Linked {
+		t.Fatalf("re-link: status=%d linked=%v, want 200/true (reason=%q)", rec.Code, env.Data.Linked, env.Data.Reason)
+	}
+	var reloaded model.User
+	if err := model.DB.First(&reloaded, user.Id).Error; err != nil {
+		t.Fatalf("reload user: %v", err)
+	}
+	if reloaded.Phone != testVectorPhone {
+		t.Errorf("phone after re-link = %q, want %q", reloaded.Phone, testVectorPhone)
+	}
+}
+
+// Task 5 link-phone conflict gate: the phone is already linked to a DIFFERENT
+// account → 200 {linked:false, reason:"already_linked"}, and neither the owner's
+// row nor the requesting account is modified.
+func TestDongbuddyLinkPhone_AlreadyLinked(t *testing.T) {
+	setupDongbuddyHandlerTestDB(t)
+	setDongbuddySecrets(t)
+
+	// Requesting account (installId derives to kb-11111111), Phone empty.
+	requester := fixtureRecoverUser(t, "kb-11111111", "", "at-link", model.UserStatusEnabled)
+	// A different account already owns the phone.
+	owner := fixtureRecoverUser(t, "kb-22222222", testVectorPhone, "at-link-owner", model.UserStatusEnabled)
+
+	ticket := signDongbuddyLinkTicket(t, testVectorPhone, vectorInstallId, "link-nonce-conflict")
+	rec, env := postDongbuddyLinkPhone(t, ticket)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	if env.Data.Linked || env.Data.Reason != "already_linked" {
+		t.Fatalf("linked=%v reason=%q, want false/already_linked", env.Data.Linked, env.Data.Reason)
+	}
+	// The owner's row is untouched and the requester was NOT linked.
+	var reloadOwner model.User
+	if err := model.DB.First(&reloadOwner, owner.Id).Error; err != nil {
+		t.Fatalf("reload owner: %v", err)
+	}
+	if reloadOwner.Phone != testVectorPhone {
+		t.Errorf("owner phone changed to %q, want %q", reloadOwner.Phone, testVectorPhone)
+	}
+	var reloadReq model.User
+	if err := model.DB.First(&reloadReq, requester.Id).Error; err != nil {
+		t.Fatalf("reload requester: %v", err)
+	}
+	if reloadReq.Phone != "" {
+		t.Errorf("requester must not be linked on conflict, got phone=%q", reloadReq.Phone)
+	}
+}
+
+// Task 5 link-phone no_account: derived username is shape-illegal (installId
+// strips to non-hex) → 200 {linked:false, reason:"no_account"}.
+func TestDongbuddyLinkPhone_NoAccount_IllegalShape(t *testing.T) {
+	setupDongbuddyHandlerTestDB(t)
+	setDongbuddySecrets(t)
+
+	// "zzzzzzzz..." strips to kb-zzzzzzzz, which fails ^kb-[0-9a-f]{8}$.
+	ticket := signDongbuddyLinkTicket(t, testVectorPhone, "zzzzzzzz-0000-0000-0000-000000000000", "link-nonce-illegal-shape")
+	rec, env := postDongbuddyLinkPhone(t, ticket)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	if env.Data.Linked || env.Data.Reason != "no_account" {
+		t.Fatalf("linked=%v reason=%q, want false/no_account", env.Data.Linked, env.Data.Reason)
+	}
+}
+
+// Task 5 link-phone no_account: derived username is shape-legal but no such user
+// exists → no_account.
+func TestDongbuddyLinkPhone_NoAccount_UserMissing(t *testing.T) {
+	setupDongbuddyHandlerTestDB(t)
+	setDongbuddySecrets(t)
+
+	// kb-11111111 would be derived but is not registered.
+	ticket := signDongbuddyLinkTicket(t, testVectorPhone, vectorInstallId, "link-nonce-user-missing")
+	rec, env := postDongbuddyLinkPhone(t, ticket)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	if env.Data.Linked || env.Data.Reason != "no_account" {
+		t.Fatalf("linked=%v reason=%q, want false/no_account", env.Data.Linked, env.Data.Reason)
+	}
+}
+
+// Task 5 link-phone no_account: the derived account exists but is disabled →
+// no_account (a banned account must not be linkable).
+func TestDongbuddyLinkPhone_NoAccount_UserDisabled(t *testing.T) {
+	setupDongbuddyHandlerTestDB(t)
+	setDongbuddySecrets(t)
+
+	fixtureRecoverUser(t, "kb-11111111", "", "at-link-disabled", model.UserStatusDisabled)
+
+	ticket := signDongbuddyLinkTicket(t, testVectorPhone, vectorInstallId, "link-nonce-user-disabled")
+	rec, env := postDongbuddyLinkPhone(t, ticket)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	if env.Data.Linked || env.Data.Reason != "no_account" {
+		t.Fatalf("linked=%v reason=%q, want false/no_account", env.Data.Linked, env.Data.Reason)
+	}
+}
+
+// Task 5 ToLower contract: an UPPERCASE UUID installId derives to a lowercase
+// shape-legal username (matching the client's naturally-lowercase UUID), so the
+// link still succeeds.
+func TestDongbuddyLinkPhone_UppercaseInstallIdDerivesLowercase(t *testing.T) {
+	setupDongbuddyHandlerTestDB(t)
+	setDongbuddySecrets(t)
+
+	user := fixtureRecoverUser(t, "kb-aaaaaaaa", "", "at-link-upper", model.UserStatusEnabled)
+
+	// Uppercase hex UUID: strip → ToLower → "aaaaaaaa..." → [:8] = "aaaaaaaa".
+	upper := "AAAAAAAA-1111-2222-3333-444444444444"
+	ticket := signDongbuddyLinkTicket(t, testVectorPhone, upper, "link-nonce-uppercase")
+	rec, env := postDongbuddyLinkPhone(t, ticket)
+	if rec.Code != http.StatusOK || !env.Data.Linked {
+		t.Fatalf("status=%d linked=%v reason=%q, want 200/true", rec.Code, env.Data.Linked, env.Data.Reason)
+	}
+	var reloaded model.User
+	if err := model.DB.First(&reloaded, user.Id).Error; err != nil {
+		t.Fatalf("reload user: %v", err)
+	}
+	if reloaded.Phone != testVectorPhone {
+		t.Errorf("phone not linked for uppercase installId: got %q", reloaded.Phone)
+	}
+}
+
+// Task 5 derivation length gate: an installId that strips to fewer than 8 chars
+// cannot form a username → no_account (no panic on the [:8] slice).
+func TestDongbuddyLinkPhone_TooShortInstallId(t *testing.T) {
+	setupDongbuddyHandlerTestDB(t)
+	setDongbuddySecrets(t)
+
+	ticket := signDongbuddyLinkTicket(t, testVectorPhone, "abc", "link-nonce-too-short")
+	rec, env := postDongbuddyLinkPhone(t, ticket)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	if env.Data.Linked || env.Data.Reason != "no_account" {
+		t.Fatalf("linked=%v reason=%q, want false/no_account", env.Data.Linked, env.Data.Reason)
+	}
+}
+
+// Task 5 前置链复用 (link-phone eats the same guard chain as recover): the nonce
+// is single-use — replaying the SAME ticket 401s.
+func TestDongbuddyLinkPhone_Replay401(t *testing.T) {
+	setupDongbuddyHandlerTestDB(t)
+	setDongbuddySecrets(t)
+
+	fixtureRecoverUser(t, "kb-11111111", "", "at-link", model.UserStatusEnabled)
+	ticket := signDongbuddyLinkTicket(t, testVectorPhone, vectorInstallId, "link-nonce-replay")
+
+	if rec, env := postDongbuddyLinkPhone(t, ticket); rec.Code != http.StatusOK || !env.Data.Linked {
+		t.Fatalf("first submit: status=%d linked=%v, want 200/true", rec.Code, env.Data.Linked)
+	}
+	rec, env := postDongbuddyLinkPhone(t, ticket)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("replay status = %d, want 401", rec.Code)
+	}
+	if env.Message != "invalid ticket" {
+		t.Errorf("replay message = %q, want %q", env.Message, "invalid ticket")
+	}
+}
+
+// Task 5 前置链复用: the iat upper bound also guards link-phone — a ticket whose
+// iat is too far in the future 401s (frozen clock via the dongbuddyNowUnix seam).
+func TestDongbuddyLinkPhone_IatUpperBound401(t *testing.T) {
+	setupDongbuddyHandlerTestDB(t)
+	setDongbuddySecrets(t)
+
+	now := time.Now().Unix()
+	oldNow := dongbuddyNowUnix
+	dongbuddyNowUnix = func() int64 { return now }
+	t.Cleanup(func() { dongbuddyNowUnix = oldNow })
+
+	fixtureRecoverUser(t, "kb-11111111", "", "at-link", model.UserStatusEnabled)
+	// iat 31s in the future exceeds the 30s skew allowance.
+	ticket := signDongbuddyLinkTicketAt(t, testVectorPhone, vectorInstallId, "link-nonce-iat-future", now+31)
+	rec, env := postDongbuddyLinkPhone(t, ticket)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401", rec.Code)
+	}
+	if env.Message != "invalid ticket" {
+		t.Errorf("message = %q, want %q", env.Message, "invalid ticket")
+	}
+}
+
+// Task 5 前置链复用: the per-phone rate limit also guards link-phone — the 6th
+// authenticated call inside the window gets the SAME uniform 401.
+func TestDongbuddyLinkPhone_PhoneRateLimit(t *testing.T) {
+	setupDongbuddyHandlerTestDB(t)
+	setDongbuddySecrets(t)
+
+	const phone = "+8613755550003"
+	fixtureRecoverUser(t, "kb-11111111", "", "at-link", model.UserStatusEnabled)
+
+	for i := 0; i < dongbuddyPhoneRateLimit; i++ {
+		ticket := signDongbuddyLinkTicket(t, phone, vectorInstallId, fmt.Sprintf("link-nonce-ratelimit-%d", i))
+		if rec, _ := postDongbuddyLinkPhone(t, ticket); rec.Code != http.StatusOK {
+			t.Fatalf("call %d: status = %d, want 200", i+1, rec.Code)
+		}
+	}
+	over := signDongbuddyLinkTicket(t, phone, vectorInstallId, "link-nonce-ratelimit-over")
+	rec, env := postDongbuddyLinkPhone(t, over)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("over-limit status = %d, want 401", rec.Code)
+	}
+	if env.Success || env.Message != "invalid ticket" {
+		t.Errorf("over-limit body = success:%v message:%q, want false/\"invalid ticket\"", env.Success, env.Message)
+	}
+}
+
+// Task 5 前置链复用: with no secret configured, link-phone fail-closes to 503.
+func TestDongbuddyLinkPhone_NoSecret_503(t *testing.T) {
+	oldCur, oldPrev := config.DongbuddyRecoverSecret, config.DongbuddyRecoverSecretPrevious
+	config.DongbuddyRecoverSecret = ""
+	config.DongbuddyRecoverSecretPrevious = ""
+	t.Cleanup(func() {
+		config.DongbuddyRecoverSecret = oldCur
+		config.DongbuddyRecoverSecretPrevious = oldPrev
+	})
+
+	rec, env := postDongbuddyLinkPhone(t, "does-not-matter")
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503", rec.Code)
+	}
+	if env.Success {
+		t.Error("success = true, want false")
 	}
 }
