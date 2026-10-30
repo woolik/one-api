@@ -59,6 +59,23 @@ func SearchUserTokens(userId int, keyword string) (tokens []*Token, err error) {
 	return tokens, err
 }
 
+// GetUserTokenByName looks up one of a user's tokens by exact name — a prefix
+// of a longer name must not match, unlike SearchUserTokens. When several rows
+// share the name the earliest created one (smallest Id) is returned.
+// No rows is (nil, nil), not an error, so the caller can answer found:false.
+func GetUserTokenByName(userId int, name string) (*Token, error) {
+	var token Token
+	err := DB.Where("user_id = ? AND name = ?", userId, name).
+		Order("id asc").First(&token).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &token, nil
+}
+
 func ValidateUserToken(key string) (token *Token, err error) {
 	if key == "" {
 		return nil, errors.New("未提供令牌")

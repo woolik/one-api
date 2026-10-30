@@ -451,3 +451,44 @@ func GetUsernameById(id int) (username string) {
 	DB.Model(&User{}).Where("id = ?", id).Select("username").Find(&username)
 	return username
 }
+
+// GetEarliestDongbuddyUserByPhone resolves the canonical managed account for a
+// phone number: display_name holds the phone (this fork's User has no phone
+// column) AND username carries the kb- managed-account prefix. The kb- filter
+// is a security redline — without it a stranger who happens to set the same
+// display name (and registers earlier, hence a smaller Id) would be adopted.
+// Among the matches the earliest registered account (smallest Id) wins.
+// No rows is (nil, nil), not an error, so the caller can answer found:false.
+// password is omitted like every other outbound read here (GetAllUsers,
+// SearchUsers): the recover handler has no use for the hash and must not be
+// able to serialize one. access_token is deliberately KEPT — omitting it would
+// make EnsureUserAccessToken regenerate a live token.
+func GetEarliestDongbuddyUserByPhone(phone string) (*User, error) {
+	var user User
+	err := DB.Omit("password").
+		Where("display_name = ? AND username LIKE ?", phone, "kb-%").
+		Order("id asc").First(&user).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &user, nil
+}
+
+// EnsureUserAccessToken gives a user a system-management access token only if
+// it does not have one yet. An existing non-empty AccessToken is a strict
+// no-op (zero writes) — this is the only credential side effect the cross
+// device recover flow is allowed to perform on the server.
+func EnsureUserAccessToken(user *User) error {
+	if user.AccessToken != "" {
+		return nil
+	}
+	accessToken := random.GetUUID()
+	if err := DB.Model(user).Update("access_token", accessToken).Error; err != nil {
+		return err
+	}
+	user.AccessToken = accessToken
+	return nil
+}
