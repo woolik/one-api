@@ -1,6 +1,5 @@
 import { useState } from 'react';
 import { useSelector } from 'react-redux';
-import { Link } from 'react-router-dom';
 
 // material-ui
 import { useTheme } from '@mui/material/styles';
@@ -15,8 +14,6 @@ import {
   InputAdornment,
   InputLabel,
   OutlinedInput,
-  Stack,
-  Typography,
   useMediaQuery
 } from '@mui/material';
 
@@ -48,7 +45,6 @@ const LoginForm = ({ ...others }) => {
   const matchDownSM = useMediaQuery(theme.breakpoints.down('md'));
   const customization = useSelector((state) => state.customization);
   const siteInfo = useSelector((state) => state.siteInfo);
-  // const [checked, setChecked] = useState(true);
 
   let tripartiteLogin = false;
   if (siteInfo.github_oauth || siteInfo.wechat_login || siteInfo.lark_client_id || siteInfo.oidc) {
@@ -276,23 +272,6 @@ const LoginForm = ({ ...others }) => {
                 </FormHelperText>
               )}
             </FormControl>
-            <Stack direction="row" alignItems="center" justifyContent="space-between" spacing={1}>
-              {/* <FormControlLabel
-                control={
-                  <Checkbox checked={checked} onChange={(event) => setChecked(event.target.checked)} name="checked" color="primary" />
-                }
-                label="记住我"
-              /> */}
-              <Typography
-                component={Link}
-                to="/reset"
-                variant="subtitle1"
-                color="primary"
-                sx={{ textDecoration: 'none', cursor: 'pointer' }}
-              >
-                忘记密码?
-              </Typography>
-            </Stack>
             {errors.submit && (
               <Box sx={{ mt: 3 }}>
                 <FormHelperText error>{errors.submit}</FormHelperText>
