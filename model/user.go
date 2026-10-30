@@ -452,29 +452,33 @@ func GetUsernameById(id int) (username string) {
 	return username
 }
 
-// GetEarliestDongbuddyUserByPhone resolves the canonical managed account for a
-// phone number: display_name holds the phone (this fork's User has no phone
-// column) AND username carries the kb- managed-account prefix. The kb- filter
-// is a security redline — without it a stranger who happens to set the same
-// display name (and registers earlier, hence a smaller Id) would be adopted.
-// Among the matches the earliest registered account (smallest Id) wins.
-// No rows is (nil, nil), not an error, so the caller can answer found:false.
+// GetDongbuddyUserCandidatesByPhone returns the managed-account candidates for
+// a phone number, earliest registered first: display_name holds the phone (this
+// fork's User has no phone column) AND username carries the kb- prefix, capped
+// at limit rows. The kb- filter is a security redline — without it a stranger
+// who happens to set the same display name would be adopted. Returning the
+// whole (bounded) candidate list instead of only the first row is what lets the
+// recover handler SKIP an illegal-shape squat row (LIKE 'kb-%' matches e.g.
+// kb-ZZZZZZZZ) and continue to the canonical account behind it, instead of
+// letting a squatted registration permanently shadow it (final-review
+// Important #3). No rows is (empty slice, nil) — never (nil, nil) — so callers
+// need no nil guard; a real DB failure is the only error path.
 // password is omitted like every other outbound read here (GetAllUsers,
 // SearchUsers): the recover handler has no use for the hash and must not be
 // able to serialize one. access_token is deliberately KEPT — omitting it would
 // make EnsureUserAccessToken regenerate a live token.
-func GetEarliestDongbuddyUserByPhone(phone string) (*User, error) {
-	var user User
+func GetDongbuddyUserCandidatesByPhone(phone string, limit int) ([]*User, error) {
+	var users []*User
 	err := DB.Omit("password").
 		Where("display_name = ? AND username LIKE ?", phone, "kb-%").
-		Order("id asc").First(&user).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return nil, nil
-	}
+		Order("id asc").Limit(limit).Find(&users).Error
 	if err != nil {
 		return nil, err
 	}
-	return &user, nil
+	if users == nil {
+		users = []*User{}
+	}
+	return users, nil
 }
 
 // EnsureUserAccessToken gives a user a system-management access token only if

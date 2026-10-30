@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -60,6 +61,13 @@ func setupDongbuddyHandlerTestDB(t *testing.T) {
 		t.Fatalf("automigrate: %v", err)
 	}
 	model.DB = db
+	// Clear the process-level phone rate-limit store. Like the nonce store it
+	// survives across tests, but phone values legitimately REPEAT across tests
+	// (testVectorPhone), so the unique-value hygiene cannot apply here; a
+	// per-setup reset keeps each test's quota deterministic.
+	dongbuddyPhoneMu.Lock()
+	dongbuddyPhoneHits = make(map[string][]int64)
+	dongbuddyPhoneMu.Unlock()
 	t.Cleanup(func() {
 		_ = sqlDB.Close()
 		model.DB = oldDB
@@ -85,7 +93,14 @@ func setDongbuddySecrets(t *testing.T) {
 // exp = iat + 90).
 func signDongbuddyTestTicket(t *testing.T, phone string, nonce string) string {
 	t.Helper()
-	iat := time.Now().Unix()
+	return signDongbuddyTestTicketAt(t, phone, nonce, time.Now().Unix())
+}
+
+// signDongbuddyTestTicketAt signs against an explicit iat so tests that freeze
+// the handler clock (dongbuddyNowUnix seam) can keep ticket iat/exp aligned
+// with the frozen now instead of the wall clock.
+func signDongbuddyTestTicketAt(t *testing.T, phone string, nonce string, iat int64) string {
+	t.Helper()
 	payload := struct {
 		Phone     string `json:"phone"`
 		InstallId string `json:"installId"`
@@ -442,5 +457,120 @@ func TestDongbuddyRecover_ConvergesAfterRemint(t *testing.T) {
 	}
 	if countAfterSecond != countAfterFirst {
 		t.Errorf("token rows grew from %d to %d; second recover must not mint again", countAfterFirst, countAfterSecond)
+	}
+}
+
+// Final-review Important #2 (spec §6 dual-dimension rate limit): the route's
+// CriticalRateLimit is per-IP only; the handler adds a per-phone in-process
+// gate (5 per 1200s window). Pins: unauthenticated requests consume NO quota
+// (checkpoint sits after verify+nonce), the 6th authenticated call gets the
+// SAME uniform 401 body as a ticket failure (deliberately no new oracle),
+// other phones are unaffected, and the quota recovers once the window rolls
+// over (dongbuddyNowUnix seam stands in for wall-clock passage).
+func TestDongbuddyRecover_PhoneRateLimit(t *testing.T) {
+	setupDongbuddyHandlerTestDB(t)
+	setDongbuddySecrets(t)
+
+	now := time.Now().Unix()
+	oldNow := dongbuddyNowUnix
+	dongbuddyNowUnix = func() int64 { return now }
+	t.Cleanup(func() { dongbuddyNowUnix = oldNow })
+
+	const phone = "+8613755550001"
+
+	// Garbage ticket: 401 from verify, must not touch the phone counter.
+	if rec, _ := postDongbuddyRecover(t, "garbage"); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("garbage ticket: status = %d, want 401", rec.Code)
+	}
+
+	// No user rows in this DB: every authenticated recover answers
+	// found:false, which keeps the loop cheap while still consuming quota.
+	for i := 0; i < dongbuddyPhoneRateLimit; i++ {
+		ticket := signDongbuddyTestTicketAt(t, phone, fmt.Sprintf("handler-nonce-ratelimit-%d", i), now)
+		rec, env := postDongbuddyRecover(t, ticket)
+		if rec.Code != http.StatusOK || env.Data.Found {
+			t.Fatalf("call %d: status=%d found=%v, want 200/false (body=%s)", i+1, rec.Code, env.Data.Found, rec.Body.String())
+		}
+	}
+
+	// 6th authenticated call inside the window → uniform 401, byte-identical
+	// message to a ticket failure.
+	over := signDongbuddyTestTicketAt(t, phone, "handler-nonce-ratelimit-over", now)
+	rec, env := postDongbuddyRecover(t, over)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("over-limit status = %d, want 401", rec.Code)
+	}
+	if env.Success || env.Message != "invalid ticket" {
+		t.Errorf("over-limit body = success:%v message:%q, want false/\"invalid ticket\" (uniform, no oracle)", env.Success, env.Message)
+	}
+
+	// A different phone keeps its own quota.
+	other := signDongbuddyTestTicketAt(t, "+8613755550002", "handler-nonce-ratelimit-other", now)
+	if rec, _ := postDongbuddyRecover(t, other); rec.Code != http.StatusOK {
+		t.Fatalf("other phone status = %d, want 200", rec.Code)
+	}
+
+	// After the window rolls over, the throttled phone recovers.
+	now += dongbuddyPhoneRateWindowSeconds + 1
+	after := signDongbuddyTestTicketAt(t, phone, "handler-nonce-ratelimit-after", now)
+	if rec, _ := postDongbuddyRecover(t, after); rec.Code != http.StatusOK {
+		t.Fatalf("post-window status = %d, want 200", rec.Code)
+	}
+}
+
+// Final-review Important #3 (shape gate must fall through): a squatted
+// illegal-shape kb- row holding the SMALLER Id must not permanently shadow
+// the canonical account — the traversal skips it and still returns the
+// canonical row's credentials (pre-fix: single-row lookup → found:false
+// forever, i.e. registration-squatting DoS).
+func TestDongbuddyRecover_SquatDoesNotShadowCanonical(t *testing.T) {
+	setupDongbuddyHandlerTestDB(t)
+	setDongbuddySecrets(t)
+
+	squat := fixtureRecoverUser(t, "kb-ZZZZZZZZ", testVectorPhone, "at-squat-shadow", model.UserStatusEnabled)
+	canon := fixtureRecoverUser(t, "kb-aaaaaaaa", testVectorPhone, "at-canonical", model.UserStatusEnabled)
+	fixtureRecoverToken(t, canon.Id, bareFixtureKey, model.TokenStatusEnabled, -1)
+	if squat.Id >= canon.Id {
+		t.Fatalf("fixture invariant broken: squat.Id=%d must be < canon.Id=%d", squat.Id, canon.Id)
+	}
+
+	ticket := signDongbuddyTestTicket(t, testVectorPhone, "handler-nonce-squat-shadow")
+	rec, env := postDongbuddyRecover(t, ticket)
+	if rec.Code != http.StatusOK || !env.Data.Found {
+		t.Fatalf("status=%d found=%v, want 200/true (canonical must survive the squat shadow, body=%s)", rec.Code, env.Data.Found, rec.Body.String())
+	}
+	if env.Data.User.Id != canon.Id || env.Data.User.Username != "kb-aaaaaaaa" {
+		t.Errorf("user = %d/%q, want canonical %d/kb-aaaaaaaa", env.Data.User.Id, env.Data.User.Username, canon.Id)
+	}
+	if env.Data.ApiKey != bareFixtureKey {
+		t.Errorf("apiKey = %q, want the canonical account's key %q", env.Data.ApiKey, bareFixtureKey)
+	}
+}
+
+// Final-review Important #3 (status gate must NOT fall through): a disabled
+// earlier candidate stops the traversal immediately — an admin ban must never
+// be bypassed by skipping to a later canonical row. Only shape-illegal rows
+// may be skipped.
+func TestDongbuddyRecover_DisabledDoesNotFallThrough(t *testing.T) {
+	setupDongbuddyHandlerTestDB(t)
+	setDongbuddySecrets(t)
+
+	disabled := fixtureRecoverUser(t, "kb-bbbbbbbb", testVectorPhone, "at-disabled-first", model.UserStatusDisabled)
+	canon := fixtureRecoverUser(t, "kb-aaaaaaaa", testVectorPhone, "at-canon-second", model.UserStatusEnabled)
+	fixtureRecoverToken(t, canon.Id, bareFixtureKey, model.TokenStatusEnabled, -1)
+	if disabled.Id >= canon.Id {
+		t.Fatalf("fixture invariant broken: disabled.Id=%d must be < canon.Id=%d", disabled.Id, canon.Id)
+	}
+
+	ticket := signDongbuddyTestTicket(t, testVectorPhone, "handler-nonce-disabled-nofallthrough")
+	rec, env := postDongbuddyRecover(t, ticket)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	if !env.Success || env.Data.Found {
+		t.Fatalf("success=%v found=%v, want true/false: a disabled earlier candidate must stop traversal (ban respected)", env.Success, env.Data.Found)
+	}
+	if strings.Contains(rec.Body.String(), bareFixtureKey) {
+		t.Errorf("later canonical account must not leak its key past the disabled stop, got %s", rec.Body.String())
 	}
 }

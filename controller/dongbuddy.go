@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/songquanpeng/one-api/common"
 	"github.com/songquanpeng/one-api/common/config"
 	"github.com/songquanpeng/one-api/common/helper"
 	"github.com/songquanpeng/one-api/common/logger"
@@ -45,6 +46,15 @@ type DongbuddyTicketPayload struct {
 // nonce sweep window and could replay it after the nonce entry is gone, so
 // any lifetime beyond the contracted cap is rejected outright.
 const dongbuddyMaxTicketLifetimeSeconds = int64(90)
+
+// dongbuddyMaxClockSkewSeconds bounds how far a ticket's iat may sit in the
+// FUTURE relative to server time. Without it a secret holder could sign
+// iat = now+24h / exp = iat+90 and redeem it today: it verifies immediately,
+// and after the 180s nonce sweep the same ticket stays replayable (and
+// transferable to a non-holder) for ~24h — the future-ticket replay window
+// the lifetime cap above was meant to close, re-opened through the iat axis.
+// 30s is tolerated purely for client clocks running slightly fast.
+const dongbuddyMaxClockSkewSeconds = int64(30)
 
 // verifyDongbuddyTicket checks the HMAC signature and expiry of a ticket.
 // secrets is [current, previous] for key rotation; empty entries are skipped.
@@ -95,6 +105,12 @@ func verifyDongbuddyTicket(ticket string, secrets []string, nowUnix int64) (*Don
 	if payload.Exp <= nowUnix {
 		return nil, errors.New("dongbuddy ticket: expired")
 	}
+	// Future-ticket guard (see dongbuddyMaxClockSkewSeconds): iat may run at
+	// most 30s ahead of server time, so a ticket cannot be pre-signed to stay
+	// replayable long after its nonce entry is swept.
+	if payload.Iat > nowUnix+dongbuddyMaxClockSkewSeconds {
+		return nil, errors.New("dongbuddy ticket: iat too far in the future")
+	}
 	return &payload, nil
 }
 
@@ -129,6 +145,85 @@ func consumeDongbuddyNonce(nonce string, nowUnix int64) bool {
 	return true
 }
 
+// Phone-dimension rate limit (spec §6 requires BOTH per-IP and per-phone).
+// The route already carries middleware.CriticalRateLimit() (20/20min per IP,
+// shared with login/register); this in-process gate adds the per-phone
+// dimension using the same sync.Mutex + map pattern as the nonce store —
+// single-process deployment, no shared store needed. The quota check runs
+// AFTER verify+nonce succeed, so unauthenticated requests neither consume
+// quota nor pollute the counters.
+const (
+	dongbuddyPhoneRateLimit         = 5
+	dongbuddyPhoneRateWindowSeconds = int64(1200)
+)
+
+// dongbuddyNowUnix is the handler's clock seam: production reads the wall
+// clock, tests replace it to exercise window rollover deterministically. This
+// extends the existing injection style of verifyDongbuddyTicket/consume-
+// DongbuddyNonce (nowUnix parameters) to the handler body itself.
+var dongbuddyNowUnix = func() int64 { return time.Now().Unix() }
+
+var (
+	dongbuddyPhoneMu   sync.Mutex
+	dongbuddyPhoneHits = make(map[string][]int64)
+)
+
+// consumeDongbuddyPhoneQuota claims one slot of the phone's rolling window
+// (dongbuddyPhoneRateLimit per dongbuddyPhoneRateWindowSeconds). Returns false
+// when the window is full. Hits older than the window are swept on every call,
+// for this phone and others alike, so the map cannot grow without bound.
+// nowUnix is injected by the caller — never reads the wall clock.
+func consumeDongbuddyPhoneQuota(phone string, nowUnix int64) bool {
+	dongbuddyPhoneMu.Lock()
+	defer dongbuddyPhoneMu.Unlock()
+
+	windowStart := nowUnix - dongbuddyPhoneRateWindowSeconds
+	for seen, hits := range dongbuddyPhoneHits {
+		kept := hits[:0]
+		for _, ts := range hits {
+			if ts > windowStart {
+				kept = append(kept, ts)
+			}
+		}
+		if len(kept) == 0 {
+			delete(dongbuddyPhoneHits, seen)
+		} else {
+			dongbuddyPhoneHits[seen] = kept
+		}
+	}
+	if len(dongbuddyPhoneHits[phone]) >= dongbuddyPhoneRateLimit {
+		return false
+	}
+	dongbuddyPhoneHits[phone] = append(dongbuddyPhoneHits[phone], nowUnix)
+	return true
+}
+
+// duplicateEntryValueRe matches the value echo in MySQL error 1062
+// ("Duplicate entry '<value>' for key '<index>'"). On this fork's unique
+// indexes (access_token, aff_code) the echoed value can be somebody's live
+// credential, so it must never reach the log verbatim.
+var duplicateEntryValueRe = regexp.MustCompile(`Duplicate entry '[^']*'`)
+
+// redactDuplicateEntryValue blanks the colliding value out of a duplicate-key
+// error message while keeping the index name for diagnosis.
+func redactDuplicateEntryValue(msg string) string {
+	return duplicateEntryValueRe.ReplaceAllString(msg, "Duplicate entry '<redacted>'")
+}
+
+// dongbuddyRedisWarnOnce guards a one-shot deployment warning: the nonce and
+// phone-rate stores are in-memory and therefore assume a single replica; a
+// Redis-enabled (multi-replica) deployment would let requests round-robin
+// past both guards. Plain sync.Once, not sync.OnceFunc — go.mod is go 1.20.
+var dongbuddyRedisWarnOnce sync.Once
+
+func warnIfDongbuddyStoresAssumeSingleReplica() {
+	dongbuddyRedisWarnOnce.Do(func() {
+		if common.RedisEnabled {
+			logger.SysLog("[dongbuddy-recover] WARNING: in-memory nonce/phone-rate stores assume single replica")
+		}
+	})
+}
+
 // dongbuddyDefaultTokenName is the fixed sk- key name the managed account
 // carries; recover reads it back verbatim (INV-1) and only mints a fresh one
 // when it is missing or dead.
@@ -140,6 +235,11 @@ const dongbuddyDefaultTokenName = "kunbuddy-default"
 // kb-prefixed username with a victim's phone in display_name; anything that
 // is not exactly kb-<8 lowercase hex> is treated as not found (requirement A).
 var dongbuddyUsernameRe = regexp.MustCompile(`^kb-[0-9a-f]{8}$`)
+
+// dongbuddyCandidateLimit bounds the candidate traversal so an adversarial
+// pile of squat rows can neither flood memory nor push the canonical account
+// out of the scanned window; a legitimate phone holds one managed account.
+const dongbuddyCandidateLimit = 10
 
 // maskPhone redacts a phone for audit logs, keeping the first 3 and last 4
 // characters (INV-4). Anything too short to redact meaningfully is fully
@@ -159,6 +259,8 @@ func maskPhone(phone string) string {
 // a fresh kunbuddy-default token (only when missing or dead) are the sole
 // controlled side effects.
 func DongbuddyRecover(c *gin.Context) {
+	warnIfDongbuddyStoresAssumeSingleReplica()
+
 	current := config.DongbuddyRecoverSecret
 	previous := config.DongbuddyRecoverSecretPrevious
 	if current == "" && previous == "" {
@@ -177,7 +279,7 @@ func DongbuddyRecover(c *gin.Context) {
 		return
 	}
 
-	payload, err := verifyDongbuddyTicket(body.Ticket, []string{current, previous}, time.Now().Unix())
+	payload, err := verifyDongbuddyTicket(body.Ticket, []string{current, previous}, dongbuddyNowUnix())
 	if err != nil {
 		// Uniform 401 regardless of cause — do not distinguish bad/expired/
 		// malformed to avoid an oracle for probing.
@@ -189,7 +291,18 @@ func DongbuddyRecover(c *gin.Context) {
 	// (nonce already consumed). That is acceptable semantics: the client holds the
 	// recover secret and can self-heal by signing a fresh ticket, so we do not roll
 	// the nonce back.
-	if !consumeDongbuddyNonce(payload.Nonce, time.Now().Unix()) {
+	if !consumeDongbuddyNonce(payload.Nonce, dongbuddyNowUnix()) {
+		logger.SysLog(fmt.Sprintf("[dongbuddy-recover] reject replay phone=%s install=%s", maskPhone(payload.Phone), payload.InstallId))
+		c.JSON(http.StatusUnauthorized, gin.H{"success": false, "message": "invalid ticket"})
+		return
+	}
+	// Per-phone quota gate (spec §6 second dimension). Checkpoint sits AFTER
+	// verify+nonce succeed so unauthenticated requests consume no quota; over
+	// the limit the answer is the SAME uniform 401 body as a ticket failure —
+	// deliberately no distinct "rate limited" message, which would be a new
+	// oracle telling a prober the ticket itself was valid.
+	if !consumeDongbuddyPhoneQuota(payload.Phone, dongbuddyNowUnix()) {
+		logger.SysLog(fmt.Sprintf("[dongbuddy-recover] rate limit phone=%s install=%s", maskPhone(payload.Phone), payload.InstallId))
 		c.JSON(http.StatusUnauthorized, gin.H{"success": false, "message": "invalid ticket"})
 		return
 	}
@@ -199,29 +312,51 @@ func DongbuddyRecover(c *gin.Context) {
 	}
 	// Internal failures must NOT answer found:false — that would tell the
 	// client "no such account" and invite re-registration. They go through the
-	// standard one-api success:false envelope instead.
+	// standard one-api success:false envelope instead. The error text passes
+	// through redactDuplicateEntryValue because MySQL 1062 echoes the
+	// colliding VALUE, which on the access_token unique index is a live
+	// credential that must never reach the log verbatim.
 	internalError := func(what string, err error) {
-		logger.SysError("[dongbuddy-recover] " + what + ": " + err.Error())
+		logger.SysError("[dongbuddy-recover] " + what + ": " + redactDuplicateEntryValue(err.Error()))
 		c.JSON(http.StatusOK, gin.H{"success": false, "message": "internal error"})
 	}
 
-	user, err := model.GetEarliestDongbuddyUserByPhone(payload.Phone)
+	candidates, err := model.GetDongbuddyUserCandidatesByPhone(payload.Phone, dongbuddyCandidateLimit)
 	if err != nil {
 		internalError("lookup failed", err)
 		return
 	}
-	// Requirement A: shape gate — a squatted kb-prefixed username is not the
-	// canonical managed account even though LIKE 'kb-%' matched it.
-	if user == nil || !dongbuddyUsernameRe.MatchString(user.Username) {
-		if user != nil {
-			logger.SysLog(fmt.Sprintf("[dongbuddy-recover] reject username=%s phone=%s install=%s", user.Username, maskPhone(payload.Phone), payload.InstallId))
-		}
+	if len(candidates) == 0 {
+		logger.SysLog(fmt.Sprintf("[dongbuddy-recover] no candidate phone=%s install=%s", maskPhone(payload.Phone), payload.InstallId))
 		notFound()
 		return
 	}
-	// Requirement B: a disabled account must not be adoptable.
-	if user.Status != model.UserStatusEnabled {
-		logger.SysLog(fmt.Sprintf("[dongbuddy-recover] reject disabled user=%s phone=%s install=%s", user.Username, maskPhone(payload.Phone), payload.InstallId))
+	// Candidate traversal (final-review Important #3): a single-row lookup let
+	// an illegal-shape squat row with a smaller Id permanently shadow the
+	// canonical account (registration-squatting DoS). Shape-illegal rows are
+	// SKIPPED with an audit line; a shape-legal but disabled row STOPS the
+	// traversal immediately — an admin ban must never be bypassed by falling
+	// through to a later candidate. First row passing both gates is canonical.
+	var user *model.User
+	for _, candidate := range candidates {
+		// Requirement A: shape gate — a squatted kb-prefixed username is not
+		// the canonical managed account even though LIKE 'kb-%' matched it.
+		if !dongbuddyUsernameRe.MatchString(candidate.Username) {
+			logger.SysLog(fmt.Sprintf("[dongbuddy-recover] reject username=%s phone=%s install=%s", candidate.Username, maskPhone(payload.Phone), payload.InstallId))
+			continue
+		}
+		// Requirement B: a disabled account must not be adoptable, and the
+		// ban intent must not be circumvented by later candidates.
+		if candidate.Status != model.UserStatusEnabled {
+			logger.SysLog(fmt.Sprintf("[dongbuddy-recover] reject disabled user=%s phone=%s install=%s", candidate.Username, maskPhone(payload.Phone), payload.InstallId))
+			notFound()
+			return
+		}
+		user = candidate
+		break
+	}
+	if user == nil {
+		// Every candidate failed the shape gate (each already audit-logged).
 		notFound()
 		return
 	}

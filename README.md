@@ -478,3 +478,47 @@ https://openai.justsong.cn
 同样适用于基于本项目的二开项目。
 
 依据 MIT 协议，使用者需自行承担使用本项目的风险与责任，本开源项目开发者与此无关。
+
+## Dongbuddy recover 端点（本 fork 专属运维手册）
+
+`POST /api/dongbuddy/recover` 是 Dongbuddy 客户端"手机号跨机 token 同步"的服务端：客户端用共享密钥
+对 `{phone, installId, nonce, iat, exp}` 做 HMAC-SHA256 签出一张 90 秒有效期的 ticket，本端点验签、
+烧 nonce（单次使用）、按手机号定位 `kb-` 前缀的托管账号并原样返回其 access_token 与 `kunbuddy-default`
+sk- 令牌（幂等，从不轮换既有凭据）。实现见 `controller/dongbuddy.go`。
+
+### 密钥生成与下发
+
++ 两个环境变量构成双钥槽：`DONGBUDDY_RECOVER_SECRET`（当前钥）与 `DONGBUDDY_RECOVER_SECRET_PREVIOUS`
+  （上一代钥，仅供轮换过渡期验签）。
++ 生成强随机值（**至少 32 字符**），例如：`openssl rand -hex 32`。
++ 服务端：写入部署环境的环境变量（或 `.env`），重启进程生效。
++ 客户端：同一个值要在 kunbuddy-ultra 仓库执行 `npm run tokenhub:pack-secret`
+  （`scripts/pack-tokenhub-recover-secret.mjs`）打成加密密钥块 `tokenhub-recover-secret.enc`，
+  随安装包 extraResources 分发，终端用户零配置。密钥明文永不入任何一个仓库。
++ **两端必须是同一值**，否则所有 recover 请求 401。
+
+### 两步轮换程序
+
+密钥泄露或例行轮换时，双钥槽保证轮换期间新旧客户端都能验签：
+
+1. **第一步**：生成新密钥 N。把服务端 `DONGBUDDY_RECOVER_SECRET_PREVIOUS` 设为当前旧钥 O，
+   `DONGBUDDY_RECOVER_SECRET` 设为 N，重启服务端。此后新签的 ticket 用 N，O 签的存量 ticket 仍可用。
+2. **第二步**：在 kunbuddy-ultra 仓库用 N 重新执行 `npm run tokenhub:pack-secret` 并发布新安装包。
+   待新安装包覆盖到位（或判定 O 签发的 ticket 已全部过期——ticket 只有 90 秒寿命，实际上第一步重启
+   完成即刻成立）后，把 `DONGBUDDY_RECOVER_SECRET_PREVIOUS` 清空并再次重启，旧钥 O 彻底作废。
+
+### 503 的含义
+
+`DONGBUDDY_RECOVER_SECRET` 与 `DONGBUDDY_RECOVER_SECRET_PREVIOUS` **都为空**时，端点返回
+`503 {"success":false,"message":"dongbuddy recover not configured"}`。这是刻意的 fail-closed：
+功能整体关闭，而不是降级放行——绝不存在"未配置密钥也能 recover"的路径。看到 503 说明服务端密钥
+没配上，检查环境变量注入与进程重启，而不是客户端问题。
+
+### 其他运维事实
+
++ 限流双维度：路由层 `CriticalRateLimit()` 按 IP（与登录/注册共享），处理层再按手机号
+  5 次/1200 秒窗口；超限与验签失败返回同一个统一 401 `invalid ticket`（不给探测者新 oracle）。
++ nonce 与手机号限流均为**进程内存**存储，按单副本部署假设设计；启用 Redis 的多副本部署会在
+  首次请求时打一条 `[dongbuddy-recover] WARNING` 日志提示该假设失效（请求轮转会绕过两个守卫）。
++ 审计行统一 `[dongbuddy-recover]` 前缀，手机号一律掩码（前 3 后 4），凭据值不落日志
+  （DB 重复键错误里的值回显也会被 `<redacted>` 抹除）。
