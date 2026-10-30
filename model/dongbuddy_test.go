@@ -257,6 +257,47 @@ func TestGetDongbuddyUserCandidatesByPhone_SquatAndCanonicalBothReturned(t *test
 	}
 }
 
+// TestGetDongbuddyUserCandidatesByPhone_EmptyPhoneHardGuard pins the
+// default-empty mass-match HARD GUARD (Task 5 review Important-1): the Phone
+// column defaults to the empty string so EVERY unlinked account carries it. A ticket signed with
+// phone="" — signable by any key holder, since the recover secret ships with
+// every install — would, absent the guard, match the whole unlinked kb- table
+// (id ASC, capped) and hand the EARLIEST managed account's credentials to a
+// non-owner. Removing the `if phone == ""` short-circuit in
+// GetDongbuddyUserCandidatesByPhone must turn this test red.
+func TestGetDongbuddyUserCandidatesByPhone_EmptyPhoneHardGuard(t *testing.T) {
+	setupDongbuddyTestDB(t)
+	// Two unlinked managed accounts: Phone is the default '' (never went through
+	// link-phone). The first created holds the smaller Id — exactly the row an
+	// unguarded `phone='' AND username LIKE 'kb-%' ORDER BY id ASC` would hand out.
+	fixtureUser(t, "kb-aaaaaaaa", "", "at-empty-earliest")
+	fixtureUser(t, "kb-bbbbbbbb", "", "at-empty-second")
+	// Control: a genuinely linked account must stay matchable, so the empty-phone
+	// assertion below can only be the guard's doing, not an unmatchable fixture.
+	linked := fixtureUser(t, "kb-cccccccc", "+8613711112222", "at-empty-linked")
+
+	users, err := GetDongbuddyUserCandidatesByPhone("", 10)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if users == nil {
+		t.Fatal("expected an empty NON-NIL slice, got nil")
+	}
+	if len(users) != 0 {
+		t.Fatalf("HARD GUARD violated: empty phone matched %d candidates (default-'' mass-match): %+v", len(users), users)
+	}
+
+	// Control limb: the same fixture matches a real phone, proving the query path
+	// itself works and the empty result above is the guard short-circuiting.
+	control, err := GetDongbuddyUserCandidatesByPhone("+8613711112222", 10)
+	if err != nil {
+		t.Fatalf("control query: %v", err)
+	}
+	if len(control) != 1 || control[0].Id != linked.Id {
+		t.Fatalf("control: expected exactly the linked row Id=%d, got %+v", linked.Id, control)
+	}
+}
+
 // TestGetUserTokenByName_ExpiredExactNowIsLive pins the expired_time >= now
 // boundary at the exact second (final-review 4e, pins existing SQL): row A
 // (smaller Id) expires AT now, row B (larger Id) lives another hour. Both are

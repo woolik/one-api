@@ -676,6 +676,45 @@ func TestDongbuddyRecover_DisplayNameSquatNoLongerAdopted(t *testing.T) {
 	}
 }
 
+// Task 5 review Important-1 (empty-phone 群匹配接管向量): the recover secret
+// ships with every install, so ANY key holder can sign a ticket bearing
+// phone="". The Phone column defaults to the empty string and every unlinked kb- account
+// carries it — absent the model-layer HARD GUARD the candidates query would
+// match the whole unlinked table (id ASC) and adopt the EARLIEST managed
+// account, credentials included, for a non-owner. Pins the handler-visible
+// contract: an empty-phone ticket answers 200 {found:false} and leaks none of
+// the standing candidates' credentials. Removing the guard must turn this red.
+func TestDongbuddyRecover_EmptyPhoneTicket_FoundFalse(t *testing.T) {
+	setupDongbuddyHandlerTestDB(t)
+	setDongbuddySecrets(t)
+
+	// Unlinked managed account: Phone is the default '' (never went through
+	// link-phone), shape-legal and enabled — exactly the row an unguarded query
+	// would adopt. Real credentials are seeded so any leak shows up in the body.
+	victim := fixtureRecoverUser(t, "kb-aaaaaaaa", "", "at-empty-phone-victim", model.UserStatusEnabled)
+	fixtureRecoverToken(t, victim.Id, bareFixtureKey, model.TokenStatusEnabled, -1)
+
+	ticket := signDongbuddyTestTicket(t, "", "handler-nonce-empty-phone")
+	rec, env := postDongbuddyRecover(t, ticket)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if !env.Success {
+		t.Fatalf("success = false, want true (message=%q)", env.Message)
+	}
+	if env.Data.Found {
+		t.Fatal("found = true, want false: an empty-phone ticket must never adopt the default-'' unlinked kb- 群")
+	}
+	// found:false must be a bare flag — no credential field of the standing
+	// candidate may reach the body.
+	body := rec.Body.String()
+	for _, leaked := range []string{"accessToken", "apiKey", "at-empty-phone-victim", bareFixtureKey, "kb-aaaaaaaa"} {
+		if strings.Contains(body, leaked) {
+			t.Errorf("empty-phone found:false body must not contain %q, got %s", leaked, body)
+		}
+	}
+}
+
 // Task 5 link-phone happy path: a ticket whose installId derives to an existing
 // enabled kb- account links the phone → {linked:true}, writing BOTH the Phone
 // 专列 and display_name (double-write).
@@ -821,6 +860,48 @@ func TestDongbuddyLinkPhone_NoAccount_UserDisabled(t *testing.T) {
 	}
 	if env.Data.Linked || env.Data.Reason != "no_account" {
 		t.Fatalf("linked=%v reason=%q, want false/no_account", env.Data.Linked, env.Data.Reason)
+	}
+}
+
+// Task 5 review Important-1 (empty-phone deny on link-phone): an empty-phone
+// ticket reaches link-phone too (any key holder can sign one). Absent the
+// handler's early deny it would walk derivation → conflict gate →
+// LinkDongbuddyPhone(user, "") — writing the default-empty match key as if it were
+// SMS-asserted and poisoning the Phone 专列 redline for every future recover.
+// The deny reuses the existing no_account reason (no new oracle) and must be
+// side-effect free on the row. Removing the `payload.Phone == ""` deny must
+// turn this red (linked:true).
+func TestDongbuddyLinkPhone_EmptyPhone_NoAccount(t *testing.T) {
+	setupDongbuddyHandlerTestDB(t)
+	setDongbuddySecrets(t)
+
+	// A real, enabled, shape-legal account derived from the vector installId
+	// (kb-11111111): every gate past the empty-phone deny would pass, so the
+	// no_account below can only come from the deny itself.
+	user := fixtureRecoverUser(t, "kb-11111111", "", "at-link-empty-phone", model.UserStatusEnabled)
+
+	ticket := signDongbuddyLinkTicket(t, "", vectorInstallId, "link-nonce-empty-phone")
+	rec, env := postDongbuddyLinkPhone(t, ticket)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if !env.Success {
+		t.Fatalf("success = false, want true (message=%q)", env.Message)
+	}
+	if env.Data.Linked || env.Data.Reason != "no_account" {
+		t.Fatalf("linked=%v reason=%q, want false/no_account", env.Data.Linked, env.Data.Reason)
+	}
+	// Deny 零副作用: neither the Phone 专列 nor its display_name double-write may
+	// be touched by a denied link.
+	var reloaded model.User
+	if err := model.DB.First(&reloaded, user.Id).Error; err != nil {
+		t.Fatalf("reload user: %v", err)
+	}
+	if reloaded.Phone != "" {
+		t.Errorf("empty-phone deny must not write Phone, got %q", reloaded.Phone)
+	}
+	if reloaded.DisplayName != "" {
+		t.Errorf("empty-phone deny must not write display_name, got %q", reloaded.DisplayName)
 	}
 }
 
