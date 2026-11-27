@@ -240,6 +240,7 @@ var dongbuddyUsernameRe = regexp.MustCompile(`^kb-[0-9a-f]{8}$`)
 // pile of squat rows can neither flood memory nor push the canonical account
 // out of the scanned window; a legitimate phone holds one managed account.
 const dongbuddyCandidateLimit = 10
+const dongbuddyRetryAfterSeconds = 1200
 
 // maskPhone redacts a phone for audit logs, keeping the first 3 and last 4
 // characters (INV-4). Anything too short to redact meaningfully is fully
@@ -266,6 +267,16 @@ func dongbuddyDeriveUsername(installId string) (string, bool) {
 		return "", false
 	}
 	return "kb-" + stripped[:8], true
+}
+
+func dongbuddyRateLimited(c *gin.Context, route string, phone string, installId string) {
+	c.Header("Retry-After", fmt.Sprintf("%d", dongbuddyRetryAfterSeconds))
+	c.JSON(http.StatusTooManyRequests, gin.H{
+		"success":     false,
+		"message":     "dongbuddy sync rate limited",
+		"retry_after": dongbuddyRetryAfterSeconds,
+	})
+	logger.SysLog(fmt.Sprintf("[dongbuddy-%s] rate limit phone=%s install=%s", route, maskPhone(phone), installId))
 }
 
 // DongbuddyLinkPhone handles POST /api/dongbuddy/link-phone: the SMS-asserted
@@ -310,11 +321,10 @@ func DongbuddyLinkPhone(c *gin.Context) {
 		return
 	}
 	// Per-phone quota gate, reused verbatim from recover (spec §6 second
-	// dimension). Over-limit yields the SAME uniform 401 body — deliberately no
-	// distinct "rate limited" message.
+	// dimension). The client must be able to distinguish retryable backpressure
+	// from "no account", so this is an explicit 429 with Retry-After.
 	if !consumeDongbuddyPhoneQuota(payload.Phone, dongbuddyNowUnix()) {
-		logger.SysLog(fmt.Sprintf("[dongbuddy-link] rate limit phone=%s install=%s", maskPhone(payload.Phone), payload.InstallId))
-		c.JSON(http.StatusUnauthorized, gin.H{"success": false, "message": "invalid ticket"})
+		dongbuddyRateLimited(c, "link", payload.Phone, payload.InstallId)
 		return
 	}
 
@@ -345,36 +355,110 @@ func DongbuddyLinkPhone(c *gin.Context) {
 		return
 	}
 
-	user, err := model.GetDongbuddyUserByUsername(username)
+	existing, err := model.GetDongbuddyUserByUsername(username)
 	if err != nil {
 		internalError("lookup user failed", err)
 		return
 	}
-	if user == nil || user.Status != model.UserStatusEnabled {
-		logger.SysLog(fmt.Sprintf("[dongbuddy-link] no_account username=%s phone=%s install=%s", username, maskPhone(payload.Phone), payload.InstallId))
+	if existing != nil && existing.Status != model.UserStatusEnabled {
+		logger.SysLog(fmt.Sprintf("[dongbuddy-link] no_account disabled username=%s phone=%s install=%s", username, maskPhone(payload.Phone), payload.InstallId))
 		deny("no_account")
 		return
 	}
 
-	// Conflict gate: the phone may belong to exactly one account. An existing
-	// link to ANY other user (not just kb-) blocks this one.
-	linkedToOther, err := model.DongbuddyPhoneLinkedToOther(payload.Phone, user.Id)
+	user, _, err := model.SyncDongbuddyAccount(payload.Phone, username, config.DongbuddyNewUserGroup)
 	if err != nil {
-		internalError("conflict check failed", err)
+		internalError("sync failed", err)
 		return
 	}
-	if linkedToOther {
+	if user.Username != username {
 		logger.SysLog(fmt.Sprintf("[dongbuddy-link] already_linked username=%s phone=%s install=%s", username, maskPhone(payload.Phone), payload.InstallId))
 		deny("already_linked")
 		return
 	}
-
-	if err := model.LinkDongbuddyPhone(user.Id, payload.Phone); err != nil {
-		internalError("link failed", err)
-		return
-	}
 	logger.SysLog(fmt.Sprintf("[dongbuddy-link] linked username=%s phone=%s install=%s", username, maskPhone(payload.Phone), payload.InstallId))
 	c.JSON(http.StatusOK, gin.H{"success": true, "message": "", "data": gin.H{"linked": true}})
+}
+
+// DongbuddySyncAccount handles POST /api/dongbuddy/sync-account. It is the
+// authoritative phone -> account path: an existing link is returned, an absent
+// link is created, and both paths happen under the phone-link unique key. The
+// endpoint never asks the client to register first, closing the old
+// recover-then-register race that forked accounts when recover was rate-limited.
+func DongbuddySyncAccount(c *gin.Context) {
+	warnIfDongbuddyStoresAssumeSingleReplica()
+
+	current := config.DongbuddyRecoverSecret
+	previous := config.DongbuddyRecoverSecretPrevious
+	if current == "" && previous == "" {
+		c.JSON(http.StatusServiceUnavailable, gin.H{
+			"success": false,
+			"message": "dongbuddy sync not configured",
+		})
+		return
+	}
+
+	var body struct {
+		Ticket string `json:"ticket"`
+	}
+	if err := c.ShouldBindJSON(&body); err != nil {
+		c.JSON(http.StatusUnauthorized, gin.H{"success": false, "message": "invalid ticket"})
+		return
+	}
+
+	payload, err := verifyDongbuddyTicket(body.Ticket, []string{current, previous}, dongbuddyNowUnix())
+	if err != nil {
+		c.JSON(http.StatusUnauthorized, gin.H{"success": false, "message": "invalid ticket"})
+		return
+	}
+	if !consumeDongbuddyNonce(payload.Nonce, dongbuddyNowUnix()) {
+		logger.SysLog(fmt.Sprintf("[dongbuddy-sync] reject replay phone=%s install=%s", maskPhone(payload.Phone), payload.InstallId))
+		c.JSON(http.StatusUnauthorized, gin.H{"success": false, "message": "invalid ticket"})
+		return
+	}
+	if !consumeDongbuddyPhoneQuota(payload.Phone, dongbuddyNowUnix()) {
+		dongbuddyRateLimited(c, "sync", payload.Phone, payload.InstallId)
+		return
+	}
+
+	if payload.Phone == "" {
+		logger.SysLog(fmt.Sprintf("[dongbuddy-sync] invalid empty-phone install=%s", payload.InstallId))
+		c.JSON(http.StatusOK, gin.H{"success": false, "message": "invalid phone"})
+		return
+	}
+	username, ok := dongbuddyDeriveUsername(payload.InstallId)
+	if !ok || !dongbuddyUsernameRe.MatchString(username) {
+		logger.SysLog(fmt.Sprintf("[dongbuddy-sync] invalid username install=%s phone=%s", payload.InstallId, maskPhone(payload.Phone)))
+		c.JSON(http.StatusOK, gin.H{"success": false, "message": "invalid install id"})
+		return
+	}
+
+	user, token, err := model.SyncDongbuddyAccount(payload.Phone, username, config.DongbuddyNewUserGroup)
+	if err != nil {
+		logger.SysError("[dongbuddy-sync] sync failed: " + redactDuplicateEntryValue(err.Error()))
+		c.JSON(http.StatusOK, gin.H{"success": false, "message": "internal error"})
+		return
+	}
+	if user.AccessToken == "" || token.Key == "" {
+		logger.SysError("[dongbuddy-sync] malformed credentials")
+		c.JSON(http.StatusOK, gin.H{"success": false, "message": "internal error"})
+		return
+	}
+
+	logger.SysLog(fmt.Sprintf("[dongbuddy-sync] phone=%s user=%s install=%s", maskPhone(payload.Phone), user.Username, payload.InstallId))
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"message": "",
+		"data": gin.H{
+			"user": gin.H{
+				"id":       user.Id,
+				"username": user.Username,
+				"group":    user.Group,
+			},
+			"accessToken": user.AccessToken,
+			"apiKey":      token.Key,
+		},
+	})
 }
 
 // DongbuddyRecover handles POST /api/dongbuddy/recover: it verifies the HMAC
@@ -425,13 +509,10 @@ func DongbuddyRecover(c *gin.Context) {
 		return
 	}
 	// Per-phone quota gate (spec §6 second dimension). Checkpoint sits AFTER
-	// verify+nonce succeed so unauthenticated requests consume no quota; over
-	// the limit the answer is the SAME uniform 401 body as a ticket failure —
-	// deliberately no distinct "rate limited" message, which would be a new
-	// oracle telling a prober the ticket itself was valid.
+	// verify+nonce succeed so unauthenticated requests consume no quota. 429
+	// carries Retry-After because treating it as not-found causes account forks.
 	if !consumeDongbuddyPhoneQuota(payload.Phone, dongbuddyNowUnix()) {
-		logger.SysLog(fmt.Sprintf("[dongbuddy-recover] rate limit phone=%s install=%s", maskPhone(payload.Phone), payload.InstallId))
-		c.JSON(http.StatusUnauthorized, gin.H{"success": false, "message": "invalid ticket"})
+		dongbuddyRateLimited(c, "recover", payload.Phone, payload.InstallId)
 		return
 	}
 

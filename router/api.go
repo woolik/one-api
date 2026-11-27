@@ -30,8 +30,9 @@ func SetApiRouter(router *gin.Engine) {
 		apiRouter.GET("/oauth/wechat/bind", middleware.CriticalRateLimit(), middleware.UserAuth(), auth.WeChatBind)
 		apiRouter.GET("/oauth/email/bind", middleware.CriticalRateLimit(), middleware.UserAuth(), controller.EmailBind)
 		apiRouter.POST("/topup", middleware.AdminAuth(), controller.AdminTopUp)
-		apiRouter.POST("/dongbuddy/recover", middleware.CriticalRateLimit(), controller.DongbuddyRecover)
-		apiRouter.POST("/dongbuddy/link-phone", middleware.CriticalRateLimit(), controller.DongbuddyLinkPhone)
+		apiRouter.POST("/dongbuddy/recover", middleware.DongbuddyRateLimit(), controller.DongbuddyRecover)
+		apiRouter.POST("/dongbuddy/link-phone", middleware.DongbuddyRateLimit(), controller.DongbuddyLinkPhone)
+		apiRouter.POST("/dongbuddy/sync-account", middleware.DongbuddyRateLimit(), controller.DongbuddySyncAccount)
 
 		userRoute := apiRouter.Group("/user")
 		{

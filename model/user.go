@@ -498,7 +498,8 @@ func GetDongbuddyUserCandidatesByPhone(phone string, limit int) ([]*User, error)
 	}
 	var users []*User
 	err := DB.Omit("password").
-		Where("phone = ? AND username LIKE ?", phone, "kb-%").
+		Joins("JOIN dongbuddy_phone_links ON dongbuddy_phone_links.user_id = users.id").
+		Where("dongbuddy_phone_links.phone = ? AND users.username LIKE ?", phone, "kb-%").
 		Order("id asc").Limit(limit).Find(&users).Error
 	if err != nil {
 		return nil, err
@@ -550,7 +551,9 @@ func DongbuddyPhoneLinkedToOther(phone string, userId int) (bool, error) {
 		return false, nil
 	}
 	var count int64
-	err := DB.Model(&User{}).Where("phone = ? AND id != ?", phone, userId).Count(&count).Error
+	err := DB.Model(&User{}).
+		Joins("JOIN dongbuddy_phone_links ON dongbuddy_phone_links.user_id = users.id").
+		Where("dongbuddy_phone_links.phone = ? AND users.id != ?", phone, userId).Count(&count).Error
 	if err != nil {
 		return false, err
 	}

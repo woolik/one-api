@@ -177,3 +177,5 @@ var TestPrompt = env.String("TEST_PROMPT", "Output only your specific model name
 // PREVIOUS holds the old key during rotation and may be empty.
 var DongbuddyRecoverSecret = env.String("DONGBUDDY_RECOVER_SECRET", "")
 var DongbuddyRecoverSecretPrevious = env.String("DONGBUDDY_RECOVER_SECRET_PREVIOUS", "")
+var DongbuddyNewUserGroup = env.String("DONGBUDDY_NEW_USER_GROUP", "default")
+var DongbuddyRateLimitNum = env.Int("DONGBUDDY_RATE_LIMIT", 60)

@@ -59,6 +59,9 @@ func main() {
 	if err != nil {
 		logger.FatalLog("failed to initialize Redis: " + err.Error())
 	}
+	if err = model.InvalidateDongbuddyAccountCaches(); err != nil {
+		logger.FatalLog("failed to invalidate Dongbuddy account caches: " + err.Error())
+	}
 
 	// Initialize options
 	model.InitOptionMap()

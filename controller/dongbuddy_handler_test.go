@@ -57,7 +57,7 @@ func setupDongbuddyHandlerTestDB(t *testing.T) {
 		t.Fatalf("get sql.DB: %v", err)
 	}
 	sqlDB.SetMaxOpenConns(1)
-	if err := db.AutoMigrate(&model.User{}, &model.Token{}); err != nil {
+	if err := db.AutoMigrate(&model.User{}, &model.Token{}, &model.DongbuddyPhoneLink{}, &model.DongbuddyAccountMerge{}); err != nil {
 		t.Fatalf("automigrate: %v", err)
 	}
 	model.DB = db
@@ -176,7 +176,30 @@ func fixtureRecoverUser(t *testing.T, username string, phone string, accessToken
 	if err := model.DB.Create(&user).Error; err != nil {
 		t.Fatalf("create user %s: %v", username, err)
 	}
+	if phone != "" && dongbuddyManagedUsername(username) {
+		var count int64
+		if err := model.DB.Model(&model.DongbuddyPhoneLink{}).Where("phone = ?", phone).Count(&count).Error; err != nil {
+			t.Fatalf("count phone links for %s: %v", username, err)
+		}
+		if count == 0 {
+			if err := model.DB.Create(&model.DongbuddyPhoneLink{Phone: phone, UserId: user.Id}).Error; err != nil {
+				t.Fatalf("create phone link for %s: %v", username, err)
+			}
+		}
+	}
 	return &user
+}
+
+func dongbuddyManagedUsername(username string) bool {
+	if len(username) != 11 || username[:3] != "kb-" {
+		return false
+	}
+	for _, char := range username[3:] {
+		if !(char >= '0' && char <= '9' || char >= 'a' && char <= 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 // vectorInstallId is the shared cross-repo test-vector installId; its first 8
@@ -554,15 +577,14 @@ func TestDongbuddyRecover_PhoneRateLimit(t *testing.T) {
 		}
 	}
 
-	// 6th authenticated call inside the window → uniform 401, byte-identical
-	// message to a ticket failure.
+	// 6th authenticated call inside the window → explicit 429 with Retry-After.
 	over := signDongbuddyTestTicketAt(t, phone, "handler-nonce-ratelimit-over", now)
 	rec, env := postDongbuddyRecover(t, over)
-	if rec.Code != http.StatusUnauthorized {
-		t.Fatalf("over-limit status = %d, want 401", rec.Code)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("over-limit status = %d, want 429", rec.Code)
 	}
-	if env.Success || env.Message != "invalid ticket" {
-		t.Errorf("over-limit body = success:%v message:%q, want false/\"invalid ticket\" (uniform, no oracle)", env.Success, env.Message)
+	if env.Success || rec.Header().Get("Retry-After") == "" {
+		t.Errorf("over-limit body = success:%v retry-after=%q, want false/non-empty", env.Success, rec.Header().Get("Retry-After"))
 	}
 
 	// A different phone keeps its own quota.
@@ -834,14 +856,18 @@ func TestDongbuddyLinkPhone_NoAccount_UserMissing(t *testing.T) {
 	setupDongbuddyHandlerTestDB(t)
 	setDongbuddySecrets(t)
 
-	// kb-11111111 would be derived but is not registered.
+	// A missing derived account is created atomically by the server.
 	ticket := signDongbuddyLinkTicket(t, testVectorPhone, vectorInstallId, "link-nonce-user-missing")
 	rec, env := postDongbuddyLinkPhone(t, ticket)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200", rec.Code)
 	}
-	if env.Data.Linked || env.Data.Reason != "no_account" {
-		t.Fatalf("linked=%v reason=%q, want false/no_account", env.Data.Linked, env.Data.Reason)
+	if !env.Data.Linked {
+		t.Fatalf("linked=%v reason=%q, want true", env.Data.Linked, env.Data.Reason)
+	}
+	var user model.User
+	if err := model.DB.Where("username = ?", "kb-11111111").First(&user).Error; err != nil {
+		t.Fatalf("expected atomically created user: %v", err)
 	}
 }
 
@@ -990,8 +1016,8 @@ func TestDongbuddyLinkPhone_IatUpperBound401(t *testing.T) {
 	}
 }
 
-// Task 5 前置链复用: the per-phone rate limit also guards link-phone — the 6th
-// authenticated call inside the window gets the SAME uniform 401.
+// The per-phone rate limit also guards link-phone — the 6th authenticated
+// call inside the window gets an explicit 429 with Retry-After.
 func TestDongbuddyLinkPhone_PhoneRateLimit(t *testing.T) {
 	setupDongbuddyHandlerTestDB(t)
 	setDongbuddySecrets(t)
@@ -1007,11 +1033,11 @@ func TestDongbuddyLinkPhone_PhoneRateLimit(t *testing.T) {
 	}
 	over := signDongbuddyLinkTicket(t, phone, vectorInstallId, "link-nonce-ratelimit-over")
 	rec, env := postDongbuddyLinkPhone(t, over)
-	if rec.Code != http.StatusUnauthorized {
-		t.Fatalf("over-limit status = %d, want 401", rec.Code)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("over-limit status = %d, want 429", rec.Code)
 	}
-	if env.Success || env.Message != "invalid ticket" {
-		t.Errorf("over-limit body = success:%v message:%q, want false/\"invalid ticket\"", env.Success, env.Message)
+	if env.Success || rec.Header().Get("Retry-After") == "" {
+		t.Errorf("over-limit body = success:%v retry-after=%q, want false/non-empty", env.Success, rec.Header().Get("Retry-After"))
 	}
 }
 

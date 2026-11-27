@@ -145,6 +145,12 @@ func migrateDB() error {
 	if err = DB.AutoMigrate(&User{}); err != nil {
 		return err
 	}
+	if err = DB.AutoMigrate(&DongbuddyPhoneLink{}, &DongbuddyAccountMerge{}); err != nil {
+		return err
+	}
+	if err = MigrateDongbuddyPhoneLinks(); err != nil {
+		return err
+	}
 	if err = DB.AutoMigrate(&Option{}); err != nil {
 		return err
 	}

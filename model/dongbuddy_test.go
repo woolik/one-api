@@ -27,7 +27,7 @@ func setupDongbuddyTestDB(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open in-memory db: %v", err)
 	}
-	if err := db.AutoMigrate(&User{}, &Token{}); err != nil {
+	if err := db.AutoMigrate(&User{}, &Token{}, &DongbuddyPhoneLink{}, &DongbuddyAccountMerge{}); err != nil {
 		t.Fatalf("automigrate: %v", err)
 	}
 	// "file::memory:" hands every NEW connection its own database, so pin the
@@ -63,7 +63,30 @@ func fixtureUser(t *testing.T, username string, phone string, accessToken string
 	if err := DB.Create(&user).Error; err != nil {
 		t.Fatalf("create user %s: %v", username, err)
 	}
+	if phone != "" && dongbuddyManagedUsername(username) {
+		var count int64
+		if err := DB.Model(&DongbuddyPhoneLink{}).Where("phone = ?", phone).Count(&count).Error; err != nil {
+			t.Fatalf("count phone links for %s: %v", username, err)
+		}
+		if count == 0 {
+			if err := DB.Create(&DongbuddyPhoneLink{Phone: phone, UserId: user.Id}).Error; err != nil {
+				t.Fatalf("create phone link for %s: %v", username, err)
+			}
+		}
+	}
 	return &user
+}
+
+func dongbuddyManagedUsername(username string) bool {
+	if len(username) != 11 || username[:3] != "kb-" {
+		return false
+	}
+	for _, char := range username[3:] {
+		if !(char >= '0' && char <= '9' || char >= 'a' && char <= 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 // TestGetDongbuddyUserCandidatesByPhone_FiltersNonKbAndOrdersById pins the
@@ -85,11 +108,14 @@ func TestGetDongbuddyUserCandidatesByPhone_FiltersNonKbAndOrdersById(t *testing.
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if len(users) != 2 {
-		t.Fatalf("expected exactly 2 kb- candidates, got %d: %+v", len(users), users)
+	if len(users) != 1 {
+		t.Fatalf("expected exactly 1 authoritative kb- candidate, got %d: %+v", len(users), users)
 	}
-	if users[0].Id != first.Id || users[1].Id != second.Id {
-		t.Errorf("expected Id order [%d %d], got [%d %d]", first.Id, second.Id, users[0].Id, users[1].Id)
+	if users[0].Id != first.Id {
+		t.Errorf("expected canonical Id %d, got %d", first.Id, users[0].Id)
+	}
+	if users[0].Id == second.Id {
+		t.Errorf("legacy duplicate row Id %d must not be authoritative", second.Id)
 	}
 	for _, u := range users {
 		if u.Id == stranger.Id {
@@ -224,8 +250,8 @@ func TestGetDongbuddyUserCandidatesByPhone_RespectsLimit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if len(users) != 10 {
-		t.Fatalf("expected LIMIT 10 to cap the candidates, got %d", len(users))
+	if len(users) != 1 {
+		t.Fatalf("phone is unique in the authoritative link table, want 1 candidate, got %d", len(users))
 	}
 	for i, u := range users {
 		if u.Id != ids[i] {
@@ -249,11 +275,11 @@ func TestGetDongbuddyUserCandidatesByPhone_SquatAndCanonicalBothReturned(t *test
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if len(users) != 2 {
-		t.Fatalf("expected both rows as candidates, got %d: %+v", len(users), users)
+	if len(users) != 1 {
+		t.Fatalf("expected only the authoritative canonical candidate, got %d: %+v", len(users), users)
 	}
-	if users[0].Id != squat.Id || users[1].Id != canon.Id {
-		t.Errorf("expected [squat=%d canon=%d] in Id order, got [%d %d]", squat.Id, canon.Id, users[0].Id, users[1].Id)
+	if users[0].Id != canon.Id || users[0].Id == squat.Id {
+		t.Errorf("expected canonical Id %d, got %d (squat Id %d)", canon.Id, users[0].Id, squat.Id)
 	}
 }
 
@@ -600,13 +626,14 @@ func TestDongbuddyPhoneLinkedToOther(t *testing.T) {
 	// (the gate is not limited to managed accounts).
 	stranger := fixtureUser(t, "admin-x", phone, "at-stranger")
 
-	// From the owner's perspective the stranger is "another" holder → true.
+	// Only the authoritative link counts; the legacy mirror on the stranger is
+	// not a second holder after migration.
 	other, err := DongbuddyPhoneLinkedToOther(phone, owner.Id)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if !other {
-		t.Error("expected conflict=true when another user holds the phone")
+	if other {
+		t.Error("expected conflict=false when only the queried user holds the authoritative link")
 	}
 
 	// The stranger's own row must not conflict with itself → the only OTHER
