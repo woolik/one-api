@@ -104,6 +104,9 @@ func main() {
 
 	// Initialize HTTP server
 	server := gin.New()
+	if err := setTrustedProxies(server); err != nil {
+		logger.FatalLog("failed to set trusted proxies: " + err.Error())
+	}
 	server.Use(gin.Recovery())
 	// This will cause SSE not to work!!!
 	//server.Use(gzip.Gzip(gzip.DefaultCompression))
@@ -124,4 +127,8 @@ func main() {
 	if err != nil {
 		logger.FatalLog("failed to start HTTP server: " + err.Error())
 	}
+}
+
+func setTrustedProxies(server *gin.Engine) error {
+	return server.SetTrustedProxies([]string{"127.0.0.1", "::1"})
 }
