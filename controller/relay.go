@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/songquanpeng/one-api/common"
@@ -68,7 +69,7 @@ func Relay(c *gin.Context) {
 	go processChannelRelayError(ctx, userId, channelId, channelName, *bizErr)
 	requestId := c.GetString(helper.RequestIdKey)
 	retryTimes := config.RetryTimes
-	if !shouldRetry(c, bizErr.StatusCode) {
+	if !shouldRetry(c, bizErr) {
 		logger.Errorf(ctx, "relay error happen, status code is %d, won't retry in this case", bizErr.StatusCode)
 		retryTimes = 0
 	}
@@ -92,7 +93,7 @@ func Relay(c *gin.Context) {
 		failedChannelIds = append(failedChannelIds, channelId)
 		channelName := c.GetString(ctxkey.ChannelName)
 		go processChannelRelayError(ctx, userId, channelId, channelName, *bizErr)
-		if !shouldRetry(c, bizErr.StatusCode) {
+		if !shouldRetry(c, bizErr) {
 			logger.Errorf(ctx, "relay error happen, status code is %d, won't retry in this case", bizErr.StatusCode)
 			break
 		}
@@ -110,10 +111,17 @@ func Relay(c *gin.Context) {
 	}
 }
 
-func shouldRetry(c *gin.Context, statusCode int) bool {
+func shouldRetry(c *gin.Context, relayErr *model.ErrorWithStatusCode) bool {
+	if relayErr == nil {
+		return false
+	}
 	if _, ok := c.Get(ctxkey.SpecificChannelId); ok {
 		return false
 	}
+	if isClientDisconnect(c.Request.Context(), relayErr) {
+		return false
+	}
+	statusCode := relayErr.StatusCode
 	if statusCode == http.StatusTooManyRequests {
 		return true
 	}
@@ -129,7 +137,11 @@ func shouldRetry(c *gin.Context, statusCode int) bool {
 	return true
 }
 
-func processChannelRelayError(ctx context.Context, userId int, channelId int, channelName string, err model.ErrorWithStatusCode) {
+func processChannelRelayError(ctx context.Context, userId int, channelId int, channelName string, err model.ErrorWithStatusCode) bool {
+	if isClientDisconnect(ctx, &err) {
+		logger.Errorf(ctx, "client_disconnect relay error (channel id %d, user id: %d): %s", channelId, userId, err.Message)
+		return false
+	}
 	logger.Errorf(ctx, "relay error (channel id %d, user id: %d): %s", channelId, userId, err.Message)
 	// https://platform.openai.com/docs/guides/error-codes/api-errors
 	if monitor.ShouldDisableChannel(&err.Error, err.StatusCode) {
@@ -137,6 +149,26 @@ func processChannelRelayError(ctx context.Context, userId int, channelId int, ch
 	} else {
 		monitor.Emit(channelId, false)
 	}
+	return true
+}
+
+func isClientDisconnect(ctx context.Context, relayErr *model.ErrorWithStatusCode) bool {
+	if ctx != nil && ctx.Err() != nil {
+		return true
+	}
+	if relayErr == nil {
+		return false
+	}
+	code, _ := relayErr.Code.(string)
+	switch code {
+	case "copy_response_body_failed", "write_response_body_failed":
+	default:
+		return false
+	}
+	message := strings.ToLower(relayErr.Message)
+	return strings.Contains(message, "broken pipe") ||
+		strings.Contains(message, "connection reset by peer") ||
+		strings.Contains(message, "use of closed network connection")
 }
 
 func RelayNotImplemented(c *gin.Context) {
