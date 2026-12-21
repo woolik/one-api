@@ -25,7 +25,7 @@ echo "deploying woolik/one-api@$commit"
 
 (
   cd "$REPO_ROOT/web/default"
-  npm ci
+  npm install --no-audit --no-fund
   DISABLE_ESLINT_PLUGIN=true REACT_APP_VERSION="$commit" npm run build
 )
 
