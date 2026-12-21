@@ -2,7 +2,9 @@ version: '3.4'
 
 services:
   one-api:
-    image: "${REGISTRY:-docker.io}/justsong/one-api:latest"
+    build:
+      context: .
+    image: one-api:local
     container_name: one-api
     restart: always
     command: --log-dir /app/logs
