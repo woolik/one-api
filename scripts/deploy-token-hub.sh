@@ -36,7 +36,12 @@ CGO_ENABLED=1 go -C "$REPO_ROOT" build \
   -o "/tmp/one-api-$commit"
 
 backup="/opt/one-api/one-api.bak-$commit-$(date +%Y%m%d-%H%M%S)"
-cp -a /opt/one-api/one-api "$backup"
+if [ -f /opt/one-api/one-api ]; then
+  cp -a /opt/one-api/one-api "$backup"
+else
+  backup=""
+  echo "no existing binary to back up"
+fi
 install -m 0755 "/tmp/one-api-$commit" /opt/one-api/one-api
 sudo systemctl restart "$SERVICE_NAME"
 
@@ -52,9 +57,11 @@ done
 
 if [ "$ready" -ne 1 ]; then
   echo "deployment failed; rolling back to $backup" >&2
-  install -m 0755 "$backup" /opt/one-api/one-api
-  sudo systemctl restart "$SERVICE_NAME"
+  if [ -n "$backup" ]; then
+    install -m 0755 "$backup" /opt/one-api/one-api
+    sudo systemctl restart "$SERVICE_NAME"
+  fi
   exit 1
 fi
 
-echo "deployed $commit successfully; backup: $backup"
+echo "deployed $commit successfully; backup: ${backup:-none}"
