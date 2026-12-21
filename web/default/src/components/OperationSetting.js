@@ -34,6 +34,8 @@ const OperationSetting = () => {
     RetryTimes: 0,
   });
   const [originInputs, setOriginInputs] = useState({});
+  const [newGroupName, setNewGroupName] = useState('');
+  const [newGroupRatio, setNewGroupRatio] = useState('1');
   let [loading, setLoading] = useState(false);
   let [historyTimestamp, setHistoryTimestamp] = useState(
     timestamp2string(now.getTime() / 1000 - 30 * 24 * 3600)
@@ -84,6 +86,7 @@ const OperationSetting = () => {
       showError(message);
     }
     setLoading(false);
+    return success;
   };
 
   const handleInputChange = async (e, { name, value }) => {
@@ -91,6 +94,60 @@ const OperationSetting = () => {
       await updateOption(name, value);
     } else {
       setInputs((inputs) => ({ ...inputs, [name]: value }));
+    }
+  };
+
+  const parseGroupRatio = (value) => {
+    try {
+      const parsedValue = JSON.parse(value || '{}');
+      if (
+        !parsedValue ||
+        typeof parsedValue !== 'object' ||
+        Array.isArray(parsedValue)
+      ) {
+        return null;
+      }
+      return parsedValue;
+    } catch (error) {
+      return null;
+    }
+  };
+
+  const addGroup = async () => {
+    const groupName = newGroupName.trim();
+    const groupRatioValue = Number(newGroupRatio);
+    if (groupName === '') {
+      showError(t('setting.operation.ratio.group.name_required'));
+      return;
+    }
+    if (groupName.includes(',')) {
+      showError(t('setting.operation.ratio.group.name_invalid'));
+      return;
+    }
+    if (!Number.isFinite(groupRatioValue) || groupRatioValue <= 0) {
+      showError(t('setting.operation.ratio.group.ratio_invalid'));
+      return;
+    }
+
+    const groupRatio = parseGroupRatio(inputs.GroupRatio);
+    if (groupRatio === null) {
+      showError(t('setting.operation.ratio.group.json_invalid'));
+      return;
+    }
+    if (Object.prototype.hasOwnProperty.call(groupRatio, groupName)) {
+      showError(t('setting.operation.ratio.group.duplicate'));
+      return;
+    }
+
+    groupRatio[groupName] = groupRatioValue;
+    const saved = await updateOption(
+      'GroupRatio',
+      JSON.stringify(groupRatio, null, 2)
+    );
+    if (saved) {
+      setNewGroupName('');
+      setNewGroupRatio('1');
+      showSuccess(t('setting.operation.ratio.group.added'));
     }
   };
 
@@ -263,6 +320,40 @@ const OperationSetting = () => {
               value={inputs.CompletionRatio}
               placeholder={t('setting.operation.ratio.completion.placeholder')}
             />
+          </Form.Group>
+          <Form.Group widths='equal'>
+            <Form.Input
+              label={t('setting.operation.ratio.group.add_name')}
+              placeholder={t(
+                'setting.operation.ratio.group.add_name_placeholder'
+              )}
+              value={newGroupName}
+              onChange={(e, { value }) => setNewGroupName(value)}
+              width={6}
+              disabled={loading}
+            />
+            <Form.Input
+              label={t('setting.operation.ratio.group.add_ratio')}
+              placeholder={t(
+                'setting.operation.ratio.group.add_ratio_placeholder'
+              )}
+              value={newGroupRatio}
+              onChange={(e, { value }) => setNewGroupRatio(value)}
+              type='number'
+              min='0'
+              step='0.01'
+              width={4}
+              disabled={loading}
+            />
+            <Form.Button
+              primary
+              onClick={() => {
+                addGroup().then();
+              }}
+              disabled={loading}
+            >
+              {t('setting.operation.ratio.group.add_button')}
+            </Form.Button>
           </Form.Group>
           <Form.Group widths='equal'>
             <Form.TextArea

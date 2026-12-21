@@ -630,7 +630,18 @@
         },
         "group": {
           "title": "Group Ratio",
-          "placeholder": "A JSON text where keys are group names and values are ratios"
+          "placeholder": "A JSON text where keys are group names and values are ratios",
+          "add_name": "New Group Name",
+          "add_name_placeholder": "For example: enterprise",
+          "add_ratio": "New Group Ratio",
+          "add_ratio_placeholder": "For example: 1",
+          "add_button": "Add Group",
+          "name_required": "Please enter a group name",
+          "name_invalid": "Group names cannot contain commas",
+          "ratio_invalid": "Group ratio must be a number greater than 0",
+          "json_invalid": "Current group ratios are not valid JSON",
+          "duplicate": "Group already exists",
+          "added": "Group added"
         },
         "buttons": {
           "save": "Save Ratio Settings"

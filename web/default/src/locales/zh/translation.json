@@ -628,7 +628,18 @@
         },
         "group": {
           "title": "分组倍率",
-          "placeholder": "为一个 JSON 文本，键为分组名称，值为倍率"
+          "placeholder": "为一个 JSON 文本，键为分组名称，值为倍率",
+          "add_name": "新分组名称",
+          "add_name_placeholder": "例如：enterprise",
+          "add_ratio": "新分组倍率",
+          "add_ratio_placeholder": "例如：1",
+          "add_button": "添加分组",
+          "name_required": "请输入分组名称",
+          "name_invalid": "分组名称不能包含英文逗号",
+          "ratio_invalid": "分组倍率必须是大于 0 的数字",
+          "json_invalid": "当前分组倍率不是合法的 JSON",
+          "duplicate": "分组已存在",
+          "added": "分组已添加"
         },
         "buttons": {
           "save": "保存倍率设置"
