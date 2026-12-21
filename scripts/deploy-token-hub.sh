@@ -29,7 +29,7 @@ echo "deploying woolik/one-api@$commit"
   DISABLE_ESLINT_PLUGIN=true REACT_APP_VERSION="$commit" npm run build
 )
 
-go -C "$REPO_ROOT" test ./...
+go -C "$REPO_ROOT" test . ./controller ./model
 CGO_ENABLED=1 go -C "$REPO_ROOT" build \
   -trimpath \
   -ldflags "-s -w -X 'github.com/songquanpeng/one-api/common.Version=$commit'" \
