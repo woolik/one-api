@@ -66,6 +66,73 @@ func TestMigrateDongbuddyPhoneLinks_MergesForkedAccounts(t *testing.T) {
 	}
 }
 
+func TestMigrateDongbuddyPhoneLinks_DisabledCanonicalDoesNotBlockStartup(t *testing.T) {
+	setupDongbuddyTestDB(t)
+	const phone = "+8613510915969"
+	disabled := fixtureUser(t, "kb-11111111", phone, "at-disabled-canonical")
+	if err := DB.Model(disabled).Update("status", UserStatusDisabled).Error; err != nil {
+		t.Fatalf("disable user: %v", err)
+	}
+	enabled := fixtureUser(t, "kb-22222222", phone, "at-enabled-after-disabled")
+
+	if err := MigrateDongbuddyPhoneLinks(); err != nil {
+		t.Fatalf("migrate with disabled canonical: %v", err)
+	}
+
+	var link DongbuddyPhoneLink
+	if err := DB.Where("phone = ?", phone).First(&link).Error; err != nil {
+		t.Fatalf("find disabled link: %v", err)
+	}
+	if link.UserId != disabled.Id {
+		t.Fatalf("disabled link user = %d, want %d", link.UserId, disabled.Id)
+	}
+	var user User
+	if err := DB.First(&user, disabled.Id).Error; err != nil {
+		t.Fatalf("find disabled user: %v", err)
+	}
+	if user.Status != UserStatusDisabled || user.Phone != phone {
+		t.Fatalf("disabled user changed: status=%d phone=%q", user.Status, user.Phone)
+	}
+	var enabledUser User
+	if err := DB.First(&enabledUser, enabled.Id).Error; err != nil {
+		t.Fatalf("find enabled user: %v", err)
+	}
+	if enabledUser.Id == disabled.Id || enabledUser.Phone != phone {
+		t.Fatalf("enabled candidate changed unexpectedly: id=%d phone=%q", enabledUser.Id, enabledUser.Phone)
+	}
+}
+
+func TestMigrateDongbuddyPhoneLinks_RemovesOrphanLinkAndRepairsCanonical(t *testing.T) {
+	setupDongbuddyTestDB(t)
+	const phone = "+8613777778888"
+	user := User{
+		Username:    "kb-22222222",
+		Phone:       phone,
+		Password:    "hashed-orphan-canonical",
+		AccessToken: "at-orphan-canonical",
+		AffCode:     "aff-orphan-canonical",
+		Status:      UserStatusEnabled,
+	}
+	if err := DB.Create(&user).Error; err != nil {
+		t.Fatalf("create canonical: %v", err)
+	}
+	if err := DB.Create(&DongbuddyPhoneLink{Phone: phone, UserId: user.Id + 1000}).Error; err != nil {
+		t.Fatalf("create orphan link: %v", err)
+	}
+
+	if err := MigrateDongbuddyPhoneLinks(); err != nil {
+		t.Fatalf("migrate with orphan link: %v", err)
+	}
+
+	var link DongbuddyPhoneLink
+	if err := DB.Where("phone = ?", phone).First(&link).Error; err != nil {
+		t.Fatalf("find repaired link: %v", err)
+	}
+	if link.UserId != user.Id {
+		t.Fatalf("repaired link user = %d, want %d", link.UserId, user.Id)
+	}
+}
+
 func TestSyncDongbuddyAccount_SamePhoneReturnsCanonicalAccount(t *testing.T) {
 	setupDongbuddyTestDB(t)
 	config.DongbuddyNewUserGroup = "dongbuddy"

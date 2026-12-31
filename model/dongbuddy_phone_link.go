@@ -224,21 +224,36 @@ func MigrateDongbuddyPhoneLinks() error {
 		for phone, candidates := range grouped {
 			var link DongbuddyPhoneLink
 			linkErr := tx.Where("phone = ?", phone).First(&link).Error
-			if linkErr != nil && !errors.Is(linkErr, gorm.ErrRecordNotFound) {
+			linkMissing := errors.Is(linkErr, gorm.ErrRecordNotFound)
+			if linkErr != nil && !linkMissing {
 				return linkErr
 			}
 
 			canonical := chooseDongbuddyCanonical(candidates)
-			if linkErr == nil {
-				if canonical == nil || canonical.Id != link.UserId {
-					canonical = &User{Id: link.UserId}
-					if err := tx.First(canonical, "id = ?", link.UserId).Error; err != nil {
+			if !linkMissing {
+				var linkedUser User
+				linkedUserErr := tx.First(&linkedUser, "id = ?", link.UserId).Error
+				if errors.Is(linkedUserErr, gorm.ErrRecordNotFound) {
+					if err := tx.Where("phone = ?", phone).Delete(&DongbuddyPhoneLink{}).Error; err != nil {
 						return err
 					}
+					linkMissing = true
+				} else if linkedUserErr != nil {
+					return linkedUserErr
+				} else if linkedUser.Status != UserStatusEnabled {
+					logger.SysWarnf("dongbuddy phone %s is linked to disabled user %d; skip migration", phone, link.UserId)
+					continue
+				} else {
+					canonical = &linkedUser
 				}
 			}
+
+			if linkMissing {
+				canonical = chooseDongbuddyCanonical(candidates)
+			}
 			if canonical == nil || canonical.Status != UserStatusEnabled {
-				return fmt.Errorf("dongbuddy phone %s has no enabled canonical account", phone)
+				logger.SysWarnf("dongbuddy phone %s has no enabled canonical account; skip migration", phone)
+				continue
 			}
 
 			for _, source := range candidates {
@@ -250,7 +265,7 @@ func MigrateDongbuddyPhoneLinks() error {
 				}
 			}
 
-			if linkErr != nil {
+			if linkMissing {
 				link = DongbuddyPhoneLink{Phone: phone, UserId: canonical.Id}
 				if err := tx.Create(&link).Error; err != nil {
 					if !isDongbuddyDuplicateError(err) {
