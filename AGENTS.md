@@ -84,10 +84,14 @@ systemctl show one-api -p FragmentPath -p DropInPaths -p ExecStart
 
 - Collab Hub is a separate Go service on the one-api host: source `cmd/collab-hub`, service `collab-hub`, deployed from `origin/main` with `bash scripts/deploy-collab-hub.sh main`.
 - `/etc/default/collab-hub` must be mode 0600 and supplies `DATABAG_URL`, `DATABAG_ADMIN_TOKEN`, and optional `DATABAG_CA_CERT_FILE`; it reuses `SQL_DSN` from `/etc/default/one-api`. Never duplicate secrets in source or logs.
+- The deploy script reads the 0600 environment files through `sudo awk`; run it as the deployment user with SSH agent forwarding, not as root, so `git fetch` can use the forwarded one-api key.
 - Client-facing Hub traffic is HTTPS through Nginx `/collab/` using `scripts/nginx-collab-hub.conf`; health is exposed at both `/healthz` and `/collab/healthz`. Hub-to-Databag must use HTTPS outside localhost.
+- The public gateway reaches the local Nginx on port 3455, so `/collab/` must be included in both the 443 and 3455 server blocks.
 - Every authenticated Hub call revalidates the one-api user status, Databag mapping/status, and conversation membership. Disabled users must receive 401/403/410 so clients invalidate local tokens.
 - Hub request logs contain only method, path, status, and duration. Conversation state is `/var/lib/collab-hub/state.json`, mode 0600, written atomically.
 - Databag deployment must apply `scripts/databag-logger-redaction.patch`; its logger must redact query keys `token`, `agent`, and `contact`. The patch and its test were verified against upstream `balzack/databag` on 2027-01-01.
+- Build Databag images from the official Alpine image as both builder and runtime; `golang:bookworm` produces an incompatible glibc binary.
+- Verified 2027-01-01: Collab Hub deployed from `origin/main@c5eee10`, Databag HTTPS on `172.17.3.182:7443`, firewall allows only `172.17.3.183`, and `https://token-hub.szeastroc.com/collab/healthz` returns 200. Re-verify after upgrades.
 - Hub changes require `go test ./cmd/collab-hub`; deployment also requires the standard gate `go test . ./controller ./model`.
 
 ## Dongbuddy account invariants

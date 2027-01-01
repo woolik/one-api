@@ -33,7 +33,7 @@ From the production checkout:
 bash scripts/deploy-collab-hub.sh main
 ```
 
-Nginx should include `scripts/nginx-collab-hub.conf` in the existing TLS server and forward `/collab/` to `http://127.0.0.1:18080/collab/`. The 110 MB body limit and 900-second timeouts keep the 100 MB Hub share limit effective behind the proxy.
+Nginx should include `scripts/nginx-collab-hub.conf` in the existing 443 and 3455 server blocks and forward `/collab/` to `http://127.0.0.1:18080/collab/`. The 110 MB body limit and 900-second timeouts keep the 100 MB Hub share limit effective behind the proxy.
 
 Validate:
 
