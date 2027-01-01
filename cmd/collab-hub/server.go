@@ -20,6 +20,7 @@ const maxShareBytes = 100 * 1024 * 1024
 type Config struct {
 	Databag     DatabagClient
 	Users       UserDirectory
+	Roster      RosterDirectory
 	State       *ConversationStore
 	MappingPath string
 }
@@ -27,6 +28,7 @@ type Config struct {
 type Server struct {
 	databag     DatabagClient
 	users       UserDirectory
+	roster      RosterDirectory
 	state       *ConversationStore
 	mappingPath string
 }
@@ -35,6 +37,7 @@ func NewServer(config Config) *Server {
 	return &Server{
 		databag:     config.Databag,
 		users:       config.Users,
+		roster:      config.Roster,
 		state:       config.State,
 		mappingPath: config.MappingPath,
 	}
@@ -58,6 +61,7 @@ type Contact struct {
 	UserID      int    `json:"userId"`
 	Username    string `json:"username"`
 	DisplayName string `json:"displayName"`
+	Phone       string `json:"phone"`
 }
 
 type Conversation struct {
@@ -235,6 +239,14 @@ func (server *Server) handleContacts(w http.ResponseWriter, r *http.Request, aut
 		writeError(w, http.StatusInternalServerError, "USER_DIRECTORY_UNAVAILABLE")
 		return
 	}
+	rosterNames := map[string]string{}
+	if server.roster != nil {
+		rosterNames, err = server.roster.ContactNames(r.Context())
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "ROSTER_DIRECTORY_UNAVAILABLE")
+			return
+		}
+	}
 	contacts := make([]Contact, 0, len(users))
 	for _, user := range users {
 		if user.ID == auth.User.ID {
@@ -246,7 +258,8 @@ func (server *Server) handleContacts(w http.ResponseWriter, r *http.Request, aut
 		contacts = append(contacts, Contact{
 			UserID:      user.ID,
 			Username:    user.Username,
-			DisplayName: displayName(user),
+			DisplayName: contactDisplayName(user, rosterNames),
+			Phone:       user.Phone,
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"contacts": contacts})
@@ -809,6 +822,17 @@ func displayName(user HubUser) string {
 		return strings.TrimSpace(user.DisplayName)
 	}
 	return user.Username
+}
+
+func contactDisplayName(user HubUser, rosterNames map[string]string) string {
+	username := strings.TrimSpace(strings.ToLower(user.Username))
+	if name := rosterNames[username]; name != "" {
+		return name
+	}
+	if name := rosterNames[user.Phone]; name != "" {
+		return name
+	}
+	return displayName(user)
 }
 
 func readJSON(w http.ResponseWriter, r *http.Request, output any, limit int64) error {

@@ -17,13 +17,16 @@ Collab Hub is the only server-side Databag proxy used by Dongbuddy clients. It r
 The service reads:
 
 - `/etc/default/one-api`: existing `SQL_DSN`
-- `/etc/default/collab-hub`: `DATABAG_URL`, `DATABAG_ADMIN_TOKEN`, and optional `DATABAG_CA_CERT_FILE`
+- `/etc/default/collab-hub`: `DATABAG_URL`, `DATABAG_ADMIN_TOKEN`, optional `DATABAG_CA_CERT_FILE`, and optional `COLLAB_ROSTER_DB_PATH`
 
 Optional settings:
 
 - `COLLAB_HUB_ADDR` (default `127.0.0.1:18080`)
 - `COLLAB_HUB_STATE_PATH` (default `/var/lib/collab-hub/state.json`)
 - `COLLAB_SYNC_STATE_PATH` (default `/var/lib/collab-sync/state.json`)
+- `COLLAB_ROSTER_DB_PATH` (unset by default): read-only SQLite roster used to resolve contact names by `kb_username` or normalized phone
+
+Contact responses contain `userId`, `username`, `displayName`, and `phone`. `displayName` prefers the roster name and falls back to the one-api display name.
 
 ## Deployment
 

@@ -8,6 +8,7 @@ Type=simple
 WorkingDirectory=/opt/collab-hub
 EnvironmentFile=/etc/default/one-api
 EnvironmentFile=/etc/default/collab-hub
+ReadOnlyPaths=/opt/dongbuddy-manage/data
 ExecStart=/opt/collab-hub/collab-hub
 Restart=on-failure
 RestartSec=5s

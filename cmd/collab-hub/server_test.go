@@ -50,6 +50,14 @@ type fakeDatabag struct {
 	tokens map[uint32]string
 }
 
+type fakeRoster struct {
+	names map[string]string
+}
+
+func (roster fakeRoster) ContactNames(context.Context) (map[string]string, error) {
+	return roster.names, nil
+}
+
 func (client fakeDatabag) AppToken(_ context.Context, accountID uint32) (string, error) {
 	return client.tokens[accountID], nil
 }
@@ -113,9 +121,9 @@ func newTestServer(t *testing.T) (*Server, string) {
 	t.Helper()
 	dir := t.TempDir()
 	users := fakeUsers{users: map[int]HubUser{
-		1: {ID: 1, Username: "alice", DisplayName: "Alice", Status: userStatusEnabled},
-		2: {ID: 2, Username: "bob", DisplayName: "Bob", Status: userStatusEnabled},
-		3: {ID: 3, Username: "carol", DisplayName: "Carol", Status: userStatusEnabled},
+		1: {ID: 1, Username: "alice", DisplayName: "Alice", Phone: "+8613800000001", Status: userStatusEnabled},
+		2: {ID: 2, Username: "bob", DisplayName: "Bob", Phone: "+8613800000002", Status: userStatusEnabled},
+		3: {ID: 3, Username: "carol", DisplayName: "Carol", Phone: "+8613800000003", Status: userStatusEnabled},
 	}}
 	mappings := syncStateFile{Version: 1, Mappings: map[int]syncMappingFile{
 		1: {OneAPIUserID: 1, DatabagAccountID: 101, DatabagGUID: "guid-1"},
@@ -148,11 +156,43 @@ func newTestServer(t *testing.T) (*Server, string) {
 		t.Fatal(err)
 	}
 	return NewServer(Config{
-		Databag:     fakeDatabag{tokens: map[uint32]string{101: "guid-1.access", 102: "guid-2.access", 103: "guid-3.access"}},
-		Users:       users,
+		Databag: fakeDatabag{tokens: map[uint32]string{101: "guid-1.access", 102: "guid-2.access", 103: "guid-3.access"}},
+		Users:   users,
+		Roster: fakeRoster{names: map[string]string{
+			"bob":            "李四",
+			"+8613800000003": "王五",
+		}},
 		State:       state,
 		MappingPath: mappingPath,
 	}), statePath
+}
+
+func TestContactsUseRosterNameAndPhone(t *testing.T) {
+	server, _ := newTestServer(t)
+	request := httptest.NewRequest(http.MethodGet, "/collab/v1/contacts", nil)
+	request.Header.Set("Authorization", "Bearer guid-1.access")
+	response := httptest.NewRecorder()
+	server.Handler().ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("status = %d body = %s", response.Code, response.Body.String())
+	}
+
+	var payload struct {
+		Contacts []Contact `json:"contacts"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	byID := map[int]Contact{}
+	for _, contact := range payload.Contacts {
+		byID[contact.UserID] = contact
+	}
+	if byID[2].DisplayName != "李四" || byID[2].Phone != "+8613800000002" {
+		t.Fatalf("username-bound contact = %+v", byID[2])
+	}
+	if byID[3].DisplayName != "王五" || byID[3].Phone != "+8613800000003" {
+		t.Fatalf("phone-bound contact = %+v", byID[3])
+	}
 }
 
 func TestConversationMembershipIsCheckedOnEveryCall(t *testing.T) {

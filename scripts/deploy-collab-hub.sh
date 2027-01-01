@@ -49,7 +49,7 @@ commit="$(git -C "$REPO_ROOT" rev-parse --short HEAD)"
 echo "deploying collab-hub from woolik/one-api@$commit"
 
 go -C "$REPO_ROOT" test ./cmd/collab-hub
-CGO_ENABLED=0 go -C "$REPO_ROOT" build \
+CGO_ENABLED=1 go -C "$REPO_ROOT" build \
   -trimpath \
   -o "/tmp/collab-hub-$commit" \
   ./cmd/collab-hub

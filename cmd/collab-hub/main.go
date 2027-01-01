@@ -54,6 +54,17 @@ func run(once bool) error {
 	}
 	defer users.Close()
 
+	rosterPath := os.Getenv("COLLAB_ROSTER_DB_PATH")
+	var roster RosterDirectory = noopRosterDirectory{}
+	if rosterPath != "" {
+		sqliteRoster, err := NewSQLiteRosterDirectory(rosterPath)
+		if err != nil {
+			return err
+		}
+		defer sqliteRoster.Close()
+		roster = sqliteRoster
+	}
+
 	statePath := os.Getenv("COLLAB_HUB_STATE_PATH")
 	if statePath == "" {
 		statePath = "/var/lib/collab-hub/state.json"
@@ -74,6 +85,7 @@ func run(once bool) error {
 	server := NewServer(Config{
 		Databag:     databag,
 		Users:       users,
+		Roster:      roster,
 		State:       state,
 		MappingPath: mappingPath,
 	})

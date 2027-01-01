@@ -18,6 +18,7 @@ type HubUser struct {
 	ID          int    `json:"userId"`
 	Username    string `json:"username"`
 	DisplayName string `json:"displayName"`
+	Phone       string `json:"phone"`
 	Status      int    `json:"-"`
 }
 
@@ -59,10 +60,10 @@ func (directory *SQLUserDirectory) UserByAccessToken(ctx context.Context, token 
 	}
 	var user HubUser
 	err := directory.db.QueryRowContext(ctx, `
-		SELECT id, username, display_name, status
+			SELECT id, username, display_name, phone, status
 		FROM users
 		WHERE access_token = ?
-	`, token).Scan(&user.ID, &user.Username, &user.DisplayName, &user.Status)
+		`, token).Scan(&user.ID, &user.Username, &user.DisplayName, &user.Phone, &user.Status)
 	if errors.Is(err, sql.ErrNoRows) {
 		return HubUser{}, errors.New("invalid access token")
 	}
@@ -81,10 +82,10 @@ func (directory *SQLUserDirectory) UserByID(ctx context.Context, userID int) (Hu
 	}
 	var user HubUser
 	err := directory.db.QueryRowContext(ctx, `
-		SELECT id, username, display_name, status
+			SELECT id, username, display_name, phone, status
 		FROM users
 		WHERE id = ?
-	`, userID).Scan(&user.ID, &user.Username, &user.DisplayName, &user.Status)
+		`, userID).Scan(&user.ID, &user.Username, &user.DisplayName, &user.Phone, &user.Status)
 	if errors.Is(err, sql.ErrNoRows) {
 		return HubUser{}, errors.New("user not found")
 	}
@@ -96,7 +97,7 @@ func (directory *SQLUserDirectory) UserByID(ctx context.Context, userID int) (Hu
 
 func (directory *SQLUserDirectory) EnabledUsers(ctx context.Context) ([]HubUser, error) {
 	rows, err := directory.db.QueryContext(ctx, `
-		SELECT id, username, display_name, status
+		SELECT id, username, display_name, phone, status
 		FROM users
 		WHERE status = ?
 		ORDER BY id
@@ -109,7 +110,7 @@ func (directory *SQLUserDirectory) EnabledUsers(ctx context.Context) ([]HubUser,
 	users := make([]HubUser, 0)
 	for rows.Next() {
 		var user HubUser
-		if err := rows.Scan(&user.ID, &user.Username, &user.DisplayName, &user.Status); err != nil {
+		if err := rows.Scan(&user.ID, &user.Username, &user.DisplayName, &user.Phone, &user.Status); err != nil {
 			return nil, fmt.Errorf("scan one-api user: %w", err)
 		}
 		users = append(users, user)
