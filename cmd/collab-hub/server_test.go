@@ -1,0 +1,221 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"log"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+type fakeUsers struct {
+	users map[int]HubUser
+}
+
+func (directory fakeUsers) UserByAccessToken(_ context.Context, token string) (HubUser, error) {
+	for _, user := range directory.users {
+		if token == "one-api-"+user.Username {
+			return user, nil
+		}
+	}
+	return HubUser{}, os.ErrNotExist
+}
+
+func (directory fakeUsers) UserByID(_ context.Context, userID int) (HubUser, error) {
+	user, found := directory.users[userID]
+	if !found {
+		return HubUser{}, os.ErrNotExist
+	}
+	return user, nil
+}
+
+func (directory fakeUsers) EnabledUsers(_ context.Context) ([]HubUser, error) {
+	users := make([]HubUser, 0, len(directory.users))
+	for _, user := range directory.users {
+		if user.Status == userStatusEnabled {
+			users = append(users, user)
+		}
+	}
+	return users, nil
+}
+
+type fakeDatabag struct {
+	tokens map[uint32]string
+}
+
+func (client fakeDatabag) AppToken(_ context.Context, accountID uint32) (string, error) {
+	return client.tokens[accountID], nil
+}
+
+func (client fakeDatabag) ValidateAppToken(_ context.Context, _ string) error { return nil }
+func (client fakeDatabag) ProfileMessage(_ context.Context, _ string) (DatabagDataMessage, error) {
+	return DatabagDataMessage{}, nil
+}
+func (client fakeDatabag) Cards(_ context.Context, _ string) ([]DatabagCard, error) {
+	return nil, nil
+}
+func (client fakeDatabag) AddCard(_ context.Context, _ string, _ DatabagDataMessage) (DatabagCard, error) {
+	return DatabagCard{}, nil
+}
+func (client fakeDatabag) SetCardStatus(_ context.Context, _, _, _, _ string, _ DatabagRevisions) error {
+	return nil
+}
+func (client fakeDatabag) OpenMessage(_ context.Context, _, _ string) (DatabagDataMessage, error) {
+	return DatabagDataMessage{}, nil
+}
+func (client fakeDatabag) DeliverOpenMessage(_ context.Context, _ DatabagDataMessage) (DatabagContactStatus, error) {
+	return DatabagContactStatus{}, nil
+}
+func (client fakeDatabag) CardDetail(_ context.Context, _, _ string) (DatabagCardDetail, error) {
+	return DatabagCardDetail{}, nil
+}
+func (client fakeDatabag) Channels(_ context.Context, _, _ string) ([]DatabagChannel, error) {
+	return nil, nil
+}
+func (client fakeDatabag) CreateChannel(_ context.Context, _, _, _ string) (DatabagChannel, error) {
+	return DatabagChannel{ID: "channel"}, nil
+}
+func (client fakeDatabag) Topics(_ context.Context, _, _, _ string) ([]DatabagTopic, error) {
+	return []DatabagTopic{{
+		ID: "topic",
+		Data: &DatabagTopicData{TopicDetail: &DatabagTopicDetail{
+			GUID:     "guid-1",
+			DataType: "dongbuddy.message",
+			Data:     `{"text":"hello"}`,
+			Created:  time.Now().Unix(),
+		}},
+	}}, nil
+}
+func (client fakeDatabag) CreateTopic(_ context.Context, _, _, _, _ string, _ bool) (DatabagTopic, error) {
+	return DatabagTopic{ID: "topic"}, nil
+}
+func (client fakeDatabag) UploadBlock(_ context.Context, _, _, _, _, _ string, _ io.Reader, _ int64) (DatabagAsset, error) {
+	return DatabagAsset{AssetID: "asset"}, nil
+}
+func (client fakeDatabag) SetTopicSubject(_ context.Context, _, _, _, _, _ string) error {
+	return nil
+}
+func (client fakeDatabag) ConfirmTopic(_ context.Context, _, _, _, _ string) error {
+	return nil
+}
+func (client fakeDatabag) DownloadAsset(_ context.Context, _, _, _, _, _ string) (*http.Response, error) {
+	return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(nil))}, nil
+}
+
+func newTestServer(t *testing.T) (*Server, string) {
+	t.Helper()
+	dir := t.TempDir()
+	users := fakeUsers{users: map[int]HubUser{
+		1: {ID: 1, Username: "alice", DisplayName: "Alice", Status: userStatusEnabled},
+		2: {ID: 2, Username: "bob", DisplayName: "Bob", Status: userStatusEnabled},
+		3: {ID: 3, Username: "carol", DisplayName: "Carol", Status: userStatusEnabled},
+	}}
+	mappings := syncStateFile{Version: 1, Mappings: map[int]syncMappingFile{
+		1: {OneAPIUserID: 1, DatabagAccountID: 101, DatabagGUID: "guid-1"},
+		2: {OneAPIUserID: 2, DatabagAccountID: 102, DatabagGUID: "guid-2"},
+		3: {OneAPIUserID: 3, DatabagAccountID: 103, DatabagGUID: "guid-3"},
+	}}
+	mappingPath := filepath.Join(dir, "mapping.json")
+	mappingJSON, _ := json.Marshal(mappings)
+	if err := os.WriteFile(mappingPath, mappingJSON, 0600); err != nil {
+		t.Fatal(err)
+	}
+	statePath := filepath.Join(dir, "conversations.json")
+	state, err := OpenConversationStore(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	loaded, _ := state.Load()
+	loaded.Conversations["dm-1-2"] = ConversationRow{
+		ID:                   "dm-1-2",
+		OwnerUserID:          1,
+		RecipientUserID:      2,
+		OwnerDatabagGUID:     "guid-1",
+		RecipientDatabagGUID: "guid-2",
+		ChannelID:            "channel",
+		CreatedAt:            now,
+		UpdatedAt:            now,
+	}
+	if err := state.Save(loaded); err != nil {
+		t.Fatal(err)
+	}
+	return NewServer(Config{
+		Databag:     fakeDatabag{tokens: map[uint32]string{101: "guid-1.access", 102: "guid-2.access", 103: "guid-3.access"}},
+		Users:       users,
+		State:       state,
+		MappingPath: mappingPath,
+	}), statePath
+}
+
+func TestConversationMembershipIsCheckedOnEveryCall(t *testing.T) {
+	server, _ := newTestServer(t)
+	handler := server.Handler()
+
+	request := httptest.NewRequest(http.MethodGet, "/collab/v1/conversations/dm-1-2/messages", nil)
+	request.Header.Set("Authorization", "Bearer guid-1.access")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("member status = %d body = %s", response.Code, response.Body.String())
+	}
+
+	request = httptest.NewRequest(http.MethodGet, "/collab/v1/conversations/dm-1-2/messages", nil)
+	request.Header.Set("Authorization", "Bearer guid-3.access")
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusForbidden {
+		t.Fatalf("non-member status = %d, want 403", response.Code)
+	}
+}
+
+func TestRequestLogsOmitTokens(t *testing.T) {
+	server, _ := newTestServer(t)
+	var logs bytes.Buffer
+	log.SetOutput(&logs)
+	defer log.SetOutput(os.Stderr)
+
+	request := httptest.NewRequest(http.MethodGet, "/collab/v1/conversations/dm-1-2/messages?agent=secret-agent-token", nil)
+	request.Header.Set("Authorization", "Bearer guid-1.secret-access")
+	response := httptest.NewRecorder()
+	server.Handler().ServeHTTP(response, request)
+
+	output := logs.String()
+	if response.Code != http.StatusOK {
+		t.Fatalf("status = %d", response.Code)
+	}
+	if bytes.Contains(logs.Bytes(), []byte("secret-agent-token")) || bytes.Contains(logs.Bytes(), []byte("secret-access")) {
+		t.Fatalf("log leaked a token: %s", output)
+	}
+}
+
+func TestHealthzIsAvailableBehindNginxPrefix(t *testing.T) {
+	server, _ := newTestServer(t)
+	handler := server.Handler()
+
+	request := httptest.NewRequest(http.MethodGet, "/collab/healthz", nil)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+
+	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"ok":true`) {
+		t.Fatalf("prefixed health status = %d body = %s", response.Code, response.Body.String())
+	}
+}
+
+func TestDisabledUserCannotExchangeSession(t *testing.T) {
+	server, _ := newTestServer(t)
+	request := httptest.NewRequest(http.MethodPost, "/collab/v1/session", nil)
+	request.Header.Set("Authorization", "Bearer one-api-disabled")
+	response := httptest.NewRecorder()
+	server.Handler().ServeHTTP(response, request)
+	if response.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401", response.Code)
+	}
+}

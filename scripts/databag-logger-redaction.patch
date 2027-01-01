@@ -1,0 +1,65 @@
+diff --git a/net/server/entrypoint.sh b/net/server/entrypoint.sh
+index 46912b74..8a9edc0b 100755
+--- a/net/server/entrypoint.sh
++++ b/net/server/entrypoint.sh
+@@ -19,0 +20,4 @@ cd /app/databag/net/server
++TLS_ARGS=""
++if [[ -n "$DATABAG_CERT" && -n "$DATABAG_KEY" ]]; then
++  TLS_ARGS="-c $DATABAG_CERT -k $DATABAG_KEY"
++fi
+@@ -22 +26 @@ if [[ "$DEV" == "1" ]]; then
+-  nohup ./databag -p $DATABAG_PORT -w /app/databag/net/web/build -s /var/lib/databag -t /opt/databag/transform &
+++  nohup ./databag -p $DATABAG_PORT $TLS_ARGS -w /app/databag/net/web/build -s /var/lib/databag -t /opt/databag/transform &
+@@ -25 +29 @@ else
+-  ./databag -p $DATABAG_PORT -w /app/databag/net/web/build -s /var/lib/databag -t /opt/databag/transform
+++  ./databag -p $DATABAG_PORT $TLS_ARGS -w /app/databag/net/web/build -s /var/lib/databag -t /opt/databag/transform
+diff --git a/net/server/internal/logger.go b/net/server/internal/logger.go
+index 7bc479a9..ae561f14 100644
+--- a/net/server/internal/logger.go
++++ b/net/server/internal/logger.go
+@@ -22,2 +22,4 @@ func Logger(inner http.Handler, name string) http.Handler {
+-		if requestValues.Has("token") {
+-			requestValues.Set("token", "[REDACTED]")
++		for _, key := range []string{"token", "agent", "contact"} {
++			if requestValues.Has(key) {
++				requestValues.Set(key, "[REDACTED]")
++			}
+diff --git a/net/server/internal/logger_test.go b/net/server/internal/logger_test.go
+new file mode 100644
+index 00000000..db7ed8f5
+--- /dev/null
++++ b/net/server/internal/logger_test.go
+@@ -0,0 +1,33 @@
++package databag
++
++import (
++	"bytes"
++	"log"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++)
++
++func TestLoggerRedactsAllQueryTokens(t *testing.T) {
++	var output bytes.Buffer
++	log.SetOutput(&output)
++	defer log.SetOutput(nil)
++
++	handler := Logger(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		w.WriteHeader(http.StatusOK)
++	}), "test")
++	request := httptest.NewRequest(http.MethodGet, "/content?agent=agent-secret&contact=contact-secret&token=token-secret", nil)
++	response := httptest.NewRecorder()
++
++	handler.ServeHTTP(response, request)
++
++	if response.Code != http.StatusOK {
++		t.Fatalf("status = %d", response.Code)
++	}
++	for _, secret := range []string{"agent-secret", "contact-secret", "token-secret"} {
++		if strings.Contains(output.String(), secret) {
++			t.Fatalf("logger leaked %q: %s", secret, output.String())
++		}
++	}
++}
