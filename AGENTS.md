@@ -91,12 +91,12 @@ systemctl show one-api -p FragmentPath -p DropInPaths -p ExecStart
 - Every authenticated Hub call revalidates the one-api user status, Databag mapping/status, and conversation membership. Disabled users must receive 401/403/410 so clients invalidate local tokens.
 - Databag contact tokens are `<ownerDatabagGUID>.<recipient-held owner-card inToken>`. A recipient must query that card under the recipient's app token; never use the recipient GUID or a numeric account ID as the prefix.
 - Databag has one global admin session and `PUT /admin/access` invalidates the previous session. Hub must refresh its cached admin session and retry once when account-auth returns 401; `collab-sync` re-authenticates at the start of each cycle.
-- Conversation list responses carry the persisted `topicRevision`; message requests accept a nonnegative `revision` query. Databag revision queries return changed topic markers only, so Hub must fetch each changed topic detail individually and persist the returned topic revision.
+- Conversation list responses carry the persisted `topicRevision`; message requests accept a nonnegative `revision` query. Databag revision queries return changed topic markers only, so Hub must fetch each changed topic detail from `/content/channels/{channelID}/topics/{topicID}/detail` and persist the returned topic revision.
 - Hub request logs contain only method, path, status, and duration. Conversation state is `/var/lib/collab-hub/state.json`, mode 0600, written atomically.
 - Databag deployment must apply `scripts/databag-logger-redaction.patch`; its logger must redact query keys `token`, `agent`, and `contact`. The patch and its test were verified against upstream `balzack/databag` on 2027-01-01.
 - Build Databag images from the official Alpine image as both builder and runtime; `golang:bookworm` produces an incompatible glibc binary.
 - Collab Hub builds with `CGO_ENABLED=1` because its read-only roster source uses `github.com/mattn/go-sqlite3`; do not switch that build to CGO-disabled without replacing the roster source.
-- Verified 2027-01-01: Collab Hub deployed from `origin/main@dc3cdfa`, Databag HTTPS on `172.17.3.182:7443`, firewall allows only `172.17.3.183`, and `https://token-hub.szeastroc.com/collab/healthz` returns 200. Re-verify after upgrades.
+- Verified 2027-01-01: Collab Hub deployed from `origin/main@3407bc6`, Databag HTTPS on `172.17.3.182:7443`, firewall allows only `172.17.3.183`, and `https://token-hub.szeastroc.com/collab/healthz` returns 200. Re-verify after upgrades.
 - Hub changes require `go test ./cmd/collab-hub`; deployment also requires the standard gate `go test . ./controller ./model`.
 
 ## Dongbuddy account invariants
