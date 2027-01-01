@@ -743,22 +743,18 @@ func (server *Server) conversationAccess(ctx context.Context, auth appAuth, row 
 	if err != nil {
 		return "", "", err
 	}
-	ownerToken, err := server.tokenForMapping(ctx, auth, ownerMapping)
+	cardID, err := server.cardForContact(ctx, auth.AppToken, row.OwnerDatabagGUID)
 	if err != nil {
 		return "", "", err
 	}
-	cardID, err := server.cardForContact(ctx, ownerToken, row.RecipientDatabagGUID)
-	if err != nil {
-		return "", "", err
-	}
-	detail, err := server.databag.CardDetail(ctx, ownerToken, cardID)
+	detail, err := server.databag.CardDetail(ctx, auth.AppToken, cardID)
 	if err != nil {
 		return "", "", err
 	}
 	if detail.Token == "" {
 		return "", "", errors.New("contact token unavailable")
 	}
-	return row.RecipientDatabagGUID + "." + detail.Token, tokenTypeContact, nil
+	return fmt.Sprintf("%d.%s", ownerMapping.DatabagAccountID, detail.Token), tokenTypeContact, nil
 }
 
 func (server *Server) touchConversation(conversationID string) {

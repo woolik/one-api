@@ -89,6 +89,7 @@ systemctl show one-api -p FragmentPath -p DropInPaths -p ExecStart
 - Client-facing Hub traffic is HTTPS through Nginx `/collab/` using `scripts/nginx-collab-hub.conf`; health is exposed at both `/healthz` and `/collab/healthz`. Hub-to-Databag must use HTTPS outside localhost.
 - The public gateway reaches the local Nginx on port 3455, so `/collab/` must be included in both the 443 and 3455 server blocks.
 - Every authenticated Hub call revalidates the one-api user status, Databag mapping/status, and conversation membership. Disabled users must receive 401/403/410 so clients invalidate local tokens.
+- Databag contact tokens are `<ownerDatabagAccountID>.<recipient-held owner-card inToken>`. A recipient must query that card under the recipient's app token; never use the remote GUID as the prefix.
 - Hub request logs contain only method, path, status, and duration. Conversation state is `/var/lib/collab-hub/state.json`, mode 0600, written atomically.
 - Databag deployment must apply `scripts/databag-logger-redaction.patch`; its logger must redact query keys `token`, `agent`, and `contact`. The patch and its test were verified against upstream `balzack/databag` on 2027-01-01.
 - Build Databag images from the official Alpine image as both builder and runtime; `golang:bookworm` produces an incompatible glibc binary.

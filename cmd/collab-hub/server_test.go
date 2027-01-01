@@ -47,7 +47,9 @@ func (directory fakeUsers) EnabledUsers(_ context.Context) ([]HubUser, error) {
 }
 
 type fakeDatabag struct {
-	tokens map[uint32]string
+	tokens      map[uint32]string
+	cards       map[string][]DatabagCard
+	cardDetails map[string]DatabagCardDetail
 }
 
 type fakeRoster struct {
@@ -66,8 +68,11 @@ func (client fakeDatabag) ValidateAppToken(_ context.Context, _ string) error { 
 func (client fakeDatabag) ProfileMessage(_ context.Context, _ string) (DatabagDataMessage, error) {
 	return DatabagDataMessage{}, nil
 }
-func (client fakeDatabag) Cards(_ context.Context, _ string) ([]DatabagCard, error) {
-	return nil, nil
+func (client fakeDatabag) Cards(_ context.Context, appToken string) ([]DatabagCard, error) {
+	if client.cards == nil {
+		return nil, nil
+	}
+	return client.cards[appToken], nil
 }
 func (client fakeDatabag) AddCard(_ context.Context, _ string, _ DatabagDataMessage) (DatabagCard, error) {
 	return DatabagCard{}, nil
@@ -81,8 +86,11 @@ func (client fakeDatabag) OpenMessage(_ context.Context, _, _ string) (DatabagDa
 func (client fakeDatabag) DeliverOpenMessage(_ context.Context, _ DatabagDataMessage) (DatabagContactStatus, error) {
 	return DatabagContactStatus{}, nil
 }
-func (client fakeDatabag) CardDetail(_ context.Context, _, _ string) (DatabagCardDetail, error) {
-	return DatabagCardDetail{}, nil
+func (client fakeDatabag) CardDetail(_ context.Context, _ string, cardID string) (DatabagCardDetail, error) {
+	if client.cardDetails == nil {
+		return DatabagCardDetail{}, nil
+	}
+	return client.cardDetails[cardID], nil
 }
 func (client fakeDatabag) Channels(_ context.Context, _, _ string) ([]DatabagChannel, error) {
 	return nil, nil
@@ -155,8 +163,13 @@ func newTestServer(t *testing.T) (*Server, string) {
 	if err := state.Save(loaded); err != nil {
 		t.Fatal(err)
 	}
+	databag := fakeDatabag{
+		tokens:      map[uint32]string{101: "guid-1.access", 102: "guid-2.access", 103: "guid-3.access"},
+		cards:       map[string][]DatabagCard{},
+		cardDetails: map[string]DatabagCardDetail{},
+	}
 	return NewServer(Config{
-		Databag: fakeDatabag{tokens: map[uint32]string{101: "guid-1.access", 102: "guid-2.access", 103: "guid-3.access"}},
+		Databag: databag,
 		Users:   users,
 		Roster: fakeRoster{names: map[string]string{
 			"bob":            "李四",
@@ -165,6 +178,39 @@ func newTestServer(t *testing.T) (*Server, string) {
 		State:       state,
 		MappingPath: mappingPath,
 	}), statePath
+}
+
+func TestRecipientConversationAccessUsesOwnerAccountAndOwnerCardToken(t *testing.T) {
+	server, _ := newTestServer(t)
+	databag, ok := server.databag.(fakeDatabag)
+	if !ok {
+		t.Fatal("test server did not use fakeDatabag")
+	}
+	databag.cards["guid-2.access"] = []DatabagCard{{
+		ID:   "owner-card",
+		Data: &DatabagCardData{CardProfile: &DatabagCardProfile{GUID: "guid-1"}},
+	}}
+	databag.cardDetails["owner-card"] = DatabagCardDetail{Token: "owner-card-token"}
+
+	auth := appAuth{
+		User:     HubUser{ID: 2, Username: "bob", Status: userStatusEnabled},
+		Mapping:  syncMappingFile{OneAPIUserID: 2, DatabagAccountID: 102, DatabagGUID: "guid-2"},
+		AppToken: "guid-2.access",
+	}
+	row := ConversationRow{
+		OwnerUserID:          1,
+		OwnerDatabagGUID:     "guid-1",
+		RecipientUserID:      2,
+		RecipientDatabagGUID: "guid-2",
+	}
+
+	token, tokenType, err := server.conversationAccess(context.Background(), auth, row)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if token != "101.owner-card-token" || tokenType != tokenTypeContact {
+		t.Fatalf("token = %q type = %q; want 101.owner-card-token and %q", token, tokenType, tokenTypeContact)
+	}
 }
 
 func TestContactsUseRosterNameAndPhone(t *testing.T) {
