@@ -180,7 +180,7 @@ func newTestServer(t *testing.T) (*Server, string) {
 	}), statePath
 }
 
-func TestRecipientConversationAccessUsesOwnerAccountAndOwnerCardToken(t *testing.T) {
+func TestRecipientConversationAccessUsesOwnerGuidAndOwnerCardToken(t *testing.T) {
 	server, _ := newTestServer(t)
 	databag, ok := server.databag.(fakeDatabag)
 	if !ok {
@@ -208,8 +208,8 @@ func TestRecipientConversationAccessUsesOwnerAccountAndOwnerCardToken(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	if token != "101.owner-card-token" || tokenType != tokenTypeContact {
-		t.Fatalf("token = %q type = %q; want 101.owner-card-token and %q", token, tokenType, tokenTypeContact)
+	if token != "guid-1.owner-card-token" || tokenType != tokenTypeContact {
+		t.Fatalf("token = %q type = %q; want guid-1.owner-card-token and %q", token, tokenType, tokenTypeContact)
 	}
 }
 
