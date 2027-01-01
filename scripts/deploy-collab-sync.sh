@@ -6,6 +6,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SERVICE_NAME="collab-sync"
 INSTALL_DIR="/opt/collab-sync"
 STATE_DIR="/var/lib/collab-sync"
+STATE_FILE="$STATE_DIR/state.json"
 
 remote_url="$(git -C "$REPO_ROOT" remote get-url origin)"
 case "$remote_url" in
@@ -45,7 +46,7 @@ sudo chmod 0700 "$STATE_DIR"
 sudo install -m 0755 "/tmp/collab-sync-$commit" "$INSTALL_DIR/collab-sync"
 sudo install -m 0644 "$REPO_ROOT/scripts/collab-sync.service" "/etc/systemd/system/collab-sync.service"
 sudo systemctl daemon-reload
-started_at="$(date --iso-8601=seconds)"
+started_epoch="$(date +%s)"
 sudo systemctl restart "$SERVICE_NAME"
 
 ready=0
@@ -55,7 +56,7 @@ for _ in $(seq 1 300); do
     sleep 1
     continue
   fi
-  if sudo journalctl -u "$SERVICE_NAME" --since "$started_at" --no-pager | grep -q 'sync completed:'; then
+  if sudo test -f "$STATE_FILE" && [ "$(sudo stat -c %Y "$STATE_FILE")" -ge "$started_epoch" ]; then
     ready=1
     break
   fi
