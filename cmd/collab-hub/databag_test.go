@@ -86,7 +86,7 @@ func TestTopicsFetchesFullTopicAfterRevisionChange(t *testing.T) {
 				return
 			}
 			_ = json.NewEncoder(w).Encode([]DatabagTopic{fullTopic})
-		case http.MethodGet + " /content/channels/channel/topics/topic":
+		case http.MethodGet + " /content/channels/channel/topics/topic/detail":
 			_ = json.NewEncoder(w).Encode(fullTopic)
 		default:
 			w.WriteHeader(http.StatusNotFound)

@@ -273,7 +273,7 @@ func (client *HTTPDatabagClient) Topics(ctx context.Context, token, tokenType, c
 
 func (client *HTTPDatabagClient) Topic(ctx context.Context, token, tokenType, channelID, topicID string) (DatabagTopic, error) {
 	var topic DatabagTopic
-	path := "/content/channels/" + url.PathEscape(channelID) + "/topics/" + url.PathEscape(topicID)
+	path := "/content/channels/" + url.PathEscape(channelID) + "/topics/" + url.PathEscape(topicID) + "/detail"
 	err := client.request(ctx, http.MethodGet, path, tokenQuery(tokenType, token), nil, &topic)
 	return topic, err
 }
