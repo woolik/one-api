@@ -47,8 +47,14 @@ func TestHTTPDatabagClientAccountLifecycle(t *testing.T) {
 				writer.WriteHeader(http.StatusUnauthorized)
 				return
 			}
-			username, password, ok := request.BasicAuth()
-			if !ok || username != "oneapi-7" || len(password) < 32 {
+			credentialsHeader := request.Header.Get("Credentials")
+			credentials, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(credentialsHeader, "Basic "))
+			if err != nil {
+				writer.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			username, password, found := strings.Cut(string(credentials), ":")
+			if !found || username != "oneapi-7" || len(password) < 32 {
 				writer.WriteHeader(http.StatusUnauthorized)
 				return
 			}

@@ -142,7 +142,8 @@ func (client *HTTPDatabagClient) requestWithBasicAuth(ctx context.Context, metho
 		request.Header.Set("Content-Type", "application/json")
 	}
 	if username != "" || password != "" {
-		request.SetBasicAuth(username, password)
+		credentials := base64.StdEncoding.EncodeToString([]byte(username + ":" + password))
+		request.Header.Set("Credentials", "Basic "+credentials)
 	}
 
 	response, err := client.httpClient.Do(request)
