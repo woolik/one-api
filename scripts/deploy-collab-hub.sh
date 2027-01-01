@@ -2,7 +2,7 @@
 set -euo pipefail
 
 BRANCH="${1:-main}"
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SERVICE_NAME="collab-hub"
 INSTALL_DIR="/opt/collab-hub"
 STATE_DIR="/var/lib/collab-hub"
