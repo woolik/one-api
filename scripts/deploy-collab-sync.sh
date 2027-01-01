@@ -55,7 +55,7 @@ for _ in $(seq 1 300); do
     sleep 1
     continue
   fi
-  if journalctl -u "$SERVICE_NAME" --since "$started_at" --no-pager | grep -q 'sync completed:'; then
+  if sudo journalctl -u "$SERVICE_NAME" --since "$started_at" --no-pager | grep -q 'sync completed:'; then
     ready=1
     break
   fi
