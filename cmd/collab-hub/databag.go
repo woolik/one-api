@@ -87,9 +87,17 @@ func (client *HTTPDatabagClient) AppToken(ctx context.Context, accountID uint32)
 	if err != nil {
 		return "", err
 	}
-	path := "/admin/accounts/" + strconv.FormatUint(uint64(accountID), 10) + "/auth"
 	var resetToken string
-	if err := client.request(ctx, http.MethodPost, path, url.Values{"token": []string{session}}, nil, &resetToken); err != nil {
+	err = client.requestAdminAccountAuth(ctx, accountID, session, &resetToken)
+	if isDatabagUnauthorized(err) {
+		client.clearAdminSession()
+		session, err = client.adminSession(ctx)
+		if err != nil {
+			return "", err
+		}
+		err = client.requestAdminAccountAuth(ctx, accountID, session, &resetToken)
+	}
+	if err != nil {
 		return "", err
 	}
 	if resetToken == "" {
@@ -113,6 +121,16 @@ func (client *HTTPDatabagClient) AppToken(ctx context.Context, accountID uint32)
 	client.appTokens[accountID] = cachedToken{token: login.AppToken, expires: time.Now().Add(client.tokenTTL)}
 	client.tokenMu.Unlock()
 	return login.AppToken, nil
+}
+
+func (client *HTTPDatabagClient) requestAdminAccountAuth(ctx context.Context, accountID uint32, session string, resetToken *string) error {
+	path := "/admin/accounts/" + strconv.FormatUint(uint64(accountID), 10) + "/auth"
+	return client.request(ctx, http.MethodPost, path, url.Values{"token": []string{session}}, nil, resetToken)
+}
+
+func isDatabagUnauthorized(err error) bool {
+	var apiErr *DatabagAPIError
+	return errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusUnauthorized
 }
 
 func (client *HTTPDatabagClient) InvalidateAppToken(accountID uint32) {
@@ -309,6 +327,13 @@ func (client *HTTPDatabagClient) adminSession(ctx context.Context) (string, erro
 	client.session = session
 	client.sessionExpiry = time.Now().Add(30 * time.Minute)
 	return session, nil
+}
+
+func (client *HTTPDatabagClient) clearAdminSession() {
+	client.sessionMu.Lock()
+	defer client.sessionMu.Unlock()
+	client.session = ""
+	client.sessionExpiry = time.Time{}
 }
 
 func (client *HTTPDatabagClient) request(ctx context.Context, method, path string, query url.Values, body []byte, output any) error {
