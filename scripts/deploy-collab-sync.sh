@@ -28,7 +28,7 @@ fi
 git -C "$REPO_ROOT" fetch --prune origin
 git -C "$REPO_ROOT" checkout "$BRANCH"
 git -C "$REPO_ROOT" reset --hard "origin/$BRANCH"
-git -C "$REPO_ROOT" clean -fd
+git -C "$REPO_ROOT" clean -fd -e 'one-api.bak-*'
 
 commit="$(git -C "$REPO_ROOT" rev-parse --short HEAD)"
 echo "deploying collab-sync from woolik/one-api@$commit"
