@@ -91,6 +91,7 @@ systemctl show one-api -p FragmentPath -p DropInPaths -p ExecStart
 - Every authenticated Hub call revalidates the one-api user status, Databag mapping/status, and conversation membership. Disabled users must receive 401/403/410 so clients invalidate local tokens.
 - Databag contact tokens are `<ownerDatabagGUID>.<recipient-held owner-card inToken>`. A recipient must query that card under the recipient's app token; never use the recipient GUID or a numeric account ID as the prefix.
 - Databag has one global admin session and `PUT /admin/access` invalidates the previous session. Hub must refresh its cached admin session and retry once when account-auth returns 401; `collab-sync` re-authenticates at the start of each cycle.
+- Conversation list responses carry the persisted `topicRevision`; message requests accept a nonnegative `revision` query. Databag revision queries return changed topic markers only, so Hub must fetch each changed topic detail individually and persist the returned topic revision.
 - Hub request logs contain only method, path, status, and duration. Conversation state is `/var/lib/collab-hub/state.json`, mode 0600, written atomically.
 - Databag deployment must apply `scripts/databag-logger-redaction.patch`; its logger must redact query keys `token`, `agent`, and `contact`. The patch and its test were verified against upstream `balzack/databag` on 2027-01-01.
 - Build Databag images from the official Alpine image as both builder and runtime; `golang:bookworm` produces an incompatible glibc binary.

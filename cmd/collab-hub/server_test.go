@@ -50,6 +50,8 @@ type fakeDatabag struct {
 	tokens      map[uint32]string
 	cards       map[string][]DatabagCard
 	cardDetails map[string]DatabagCardDetail
+	topics      map[string][]DatabagTopic
+	revisions   map[string]int64
 }
 
 type fakeRoster struct {
@@ -98,16 +100,40 @@ func (client fakeDatabag) Channels(_ context.Context, _, _ string) ([]DatabagCha
 func (client fakeDatabag) CreateChannel(_ context.Context, _, _, _ string) (DatabagChannel, error) {
 	return DatabagChannel{ID: "channel"}, nil
 }
-func (client fakeDatabag) Topics(_ context.Context, _, _, _ string) ([]DatabagTopic, error) {
-	return []DatabagTopic{{
-		ID: "topic",
+func (client fakeDatabag) Topics(_ context.Context, _, _, channelID string, sinceRevision int64) ([]DatabagTopic, int64, error) {
+	revision := int64(12)
+	if client.revisions != nil {
+		revision = client.revisions[channelID]
+	}
+	if sinceRevision >= revision {
+		return nil, revision, nil
+	}
+	topics := []DatabagTopic{{
+		ID:       "topic",
+		Revision: revision,
 		Data: &DatabagTopicData{TopicDetail: &DatabagTopicDetail{
 			GUID:     "guid-1",
 			DataType: "dongbuddy.message",
 			Data:     `{"text":"hello"}`,
 			Created:  time.Now().Unix(),
 		}},
-	}}, nil
+	}}
+	if client.topics != nil {
+		topics = client.topics[channelID]
+	}
+	return topics, revision, nil
+}
+
+func (client fakeDatabag) Topic(_ context.Context, _, _, channelID, _ string) (DatabagTopic, error) {
+	if client.topics == nil {
+		return DatabagTopic{}, os.ErrNotExist
+	}
+	for _, topic := range client.topics[channelID] {
+		if topic.ID == "topic" {
+			return topic, nil
+		}
+	}
+	return DatabagTopic{}, os.ErrNotExist
 }
 func (client fakeDatabag) CreateTopic(_ context.Context, _, _, _, _ string, _ bool) (DatabagTopic, error) {
 	return DatabagTopic{ID: "topic"}, nil
@@ -259,6 +285,64 @@ func TestConversationMembershipIsCheckedOnEveryCall(t *testing.T) {
 	handler.ServeHTTP(response, request)
 	if response.Code != http.StatusForbidden {
 		t.Fatalf("non-member status = %d, want 403", response.Code)
+	}
+}
+
+func TestConversationListAndMessagesUseTopicRevision(t *testing.T) {
+	server, _ := newTestServer(t)
+	handler := server.Handler()
+
+	request := httptest.NewRequest(http.MethodGet, "/collab/v1/conversations/dm-1-2/messages", nil)
+	request.Header.Set("Authorization", "Bearer guid-1.access")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("full message status = %d body = %s", response.Code, response.Body.String())
+	}
+	var fullPayload struct {
+		Messages []Message `json:"messages"`
+		Revision int64     `json:"revision"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &fullPayload); err != nil {
+		t.Fatal(err)
+	}
+	if len(fullPayload.Messages) != 1 || fullPayload.Revision != 12 {
+		t.Fatalf("full payload = %+v", fullPayload)
+	}
+
+	request = httptest.NewRequest(http.MethodGet, "/collab/v1/conversations/dm-1-2/messages?revision=12", nil)
+	request.Header.Set("Authorization", "Bearer guid-1.access")
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("incremental status = %d body = %s", response.Code, response.Body.String())
+	}
+	var incrementalPayload struct {
+		Messages []Message `json:"messages"`
+		Revision int64     `json:"revision"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &incrementalPayload); err != nil {
+		t.Fatal(err)
+	}
+	if len(incrementalPayload.Messages) != 0 || incrementalPayload.Revision != 12 {
+		t.Fatalf("incremental payload = %+v", incrementalPayload)
+	}
+
+	request = httptest.NewRequest(http.MethodGet, "/collab/v1/conversations", nil)
+	request.Header.Set("Authorization", "Bearer guid-1.access")
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("conversation status = %d body = %s", response.Code, response.Body.String())
+	}
+	var conversationPayload struct {
+		Conversations []Conversation `json:"conversations"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &conversationPayload); err != nil {
+		t.Fatal(err)
+	}
+	if len(conversationPayload.Conversations) != 1 || conversationPayload.Conversations[0].TopicRevision != 12 {
+		t.Fatalf("conversation payload = %+v", conversationPayload)
 	}
 }
 

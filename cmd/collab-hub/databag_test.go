@@ -65,3 +65,50 @@ func TestAppTokenRefreshesInvalidatedAdminSession(t *testing.T) {
 		t.Fatalf("admin access count = %d, want 1", adminAccessCount)
 	}
 }
+
+func TestTopicsFetchesFullTopicAfterRevisionChange(t *testing.T) {
+	topicDetail := DatabagTopicDetail{
+		GUID:     "guid",
+		DataType: "dongbuddy.message",
+		Data:     `{"text":"hello"}`,
+	}
+	fullTopic := DatabagTopic{
+		ID:       "topic",
+		Revision: 12,
+		Data:     &DatabagTopicData{TopicDetail: &topicDetail},
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("topic-revision", "12")
+		switch r.Method + " " + r.URL.Path {
+		case http.MethodGet + " /content/channels/channel/topics":
+			if r.URL.Query().Get("revision") == "11" {
+				_ = json.NewEncoder(w).Encode([]DatabagTopic{{ID: "topic", Revision: 12}})
+				return
+			}
+			_ = json.NewEncoder(w).Encode([]DatabagTopic{fullTopic})
+		case http.MethodGet + " /content/channels/channel/topics/topic":
+			_ = json.NewEncoder(w).Encode(fullTopic)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	parsedURL, err := url.Parse(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := NewDatabagClient(parsedURL, "admin-token", server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	topics, revision, err := client.Topics(context.Background(), "agent-token", tokenTypeAgent, "channel", 11)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if revision != 12 || len(topics) != 1 || topics[0].Data == nil || topics[0].Data.TopicDetail == nil ||
+		topics[0].Data.TopicDetail.GUID != topicDetail.GUID || topics[0].Data.TopicDetail.Data != topicDetail.Data {
+		t.Fatalf("revision = %d topics = %+v", revision, topics)
+	}
+}

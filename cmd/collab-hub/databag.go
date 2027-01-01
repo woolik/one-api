@@ -31,7 +31,8 @@ type DatabagClient interface {
 	CardDetail(ctx context.Context, appToken, cardID string) (DatabagCardDetail, error)
 	Channels(ctx context.Context, token, tokenType string) ([]DatabagChannel, error)
 	CreateChannel(ctx context.Context, appToken, cardID, marker string) (DatabagChannel, error)
-	Topics(ctx context.Context, token, tokenType, channelID string) ([]DatabagTopic, error)
+	Topics(ctx context.Context, token, tokenType, channelID string, sinceRevision int64) ([]DatabagTopic, int64, error)
+	Topic(ctx context.Context, token, tokenType, channelID, topicID string) (DatabagTopic, error)
 	CreateTopic(ctx context.Context, token, tokenType, channelID, payload string, confirm bool) (DatabagTopic, error)
 	UploadBlock(ctx context.Context, token, tokenType, channelID, topicID, fileName string, content io.Reader, size int64) (DatabagAsset, error)
 	SetTopicSubject(ctx context.Context, token, tokenType, channelID, topicID, payload string) error
@@ -232,11 +233,49 @@ func (client *HTTPDatabagClient) CreateChannel(ctx context.Context, appToken, ca
 	return channel, err
 }
 
-func (client *HTTPDatabagClient) Topics(ctx context.Context, token, tokenType, channelID string) ([]DatabagTopic, error) {
-	var topics []DatabagTopic
+func (client *HTTPDatabagClient) Topics(ctx context.Context, token, tokenType, channelID string, sinceRevision int64) ([]DatabagTopic, int64, error) {
 	path := "/content/channels/" + url.PathEscape(channelID) + "/topics"
-	err := client.request(ctx, http.MethodGet, path, tokenQuery(tokenType, token), nil, &topics)
-	return topics, err
+	query := tokenQuery(tokenType, token)
+	if sinceRevision > 0 {
+		query.Set("revision", strconv.FormatInt(sinceRevision, 10))
+	}
+	responseBody, headers, err := client.doRequest(ctx, http.MethodGet, path, query, nil, "application/json")
+	if err != nil {
+		return nil, 0, err
+	}
+	revision, err := parseTopicRevision(headers)
+	if err != nil {
+		return nil, 0, err
+	}
+	var topics []DatabagTopic
+	if err := json.Unmarshal(responseBody, &topics); err != nil {
+		return nil, 0, fmt.Errorf("decode Databag topics")
+	}
+	if sinceRevision <= 0 {
+		return topics, revision, nil
+	}
+	for index, topic := range topics {
+		if topic.Data != nil && topic.Data.TopicDetail != nil {
+			continue
+		}
+		fullTopic, err := client.Topic(ctx, token, tokenType, channelID, topic.ID)
+		if err != nil {
+			var apiErr *DatabagAPIError
+			if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound {
+				continue
+			}
+			return nil, 0, err
+		}
+		topics[index] = fullTopic
+	}
+	return topics, revision, nil
+}
+
+func (client *HTTPDatabagClient) Topic(ctx context.Context, token, tokenType, channelID, topicID string) (DatabagTopic, error) {
+	var topic DatabagTopic
+	path := "/content/channels/" + url.PathEscape(channelID) + "/topics/" + url.PathEscape(topicID)
+	err := client.request(ctx, http.MethodGet, path, tokenQuery(tokenType, token), nil, &topic)
+	return topic, err
 }
 
 func (client *HTTPDatabagClient) CreateTopic(ctx context.Context, token, tokenType, channelID, payload string, confirm bool) (DatabagTopic, error) {
@@ -341,6 +380,20 @@ func (client *HTTPDatabagClient) request(ctx context.Context, method, path strin
 }
 
 func (client *HTTPDatabagClient) requestWithHeader(ctx context.Context, method, path string, query url.Values, body []byte, contentType string, output any) error {
+	responseBody, _, err := client.doRequest(ctx, method, path, query, body, contentType)
+	if err != nil {
+		return err
+	}
+	if output == nil {
+		return nil
+	}
+	if err := json.Unmarshal(responseBody, output); err != nil && !errors.Is(err, io.EOF) {
+		return fmt.Errorf("decode Databag response")
+	}
+	return nil
+}
+
+func (client *HTTPDatabagClient) doRequest(ctx context.Context, method, path string, query url.Values, body []byte, contentType string) ([]byte, http.Header, error) {
 	endpoint := *client.baseURL
 	endpoint.Path = endpoint.Path + path
 	endpoint.RawQuery = query.Encode()
@@ -350,26 +403,36 @@ func (client *HTTPDatabagClient) requestWithHeader(ctx context.Context, method, 
 	}
 	request, err := http.NewRequestWithContext(ctx, method, endpoint.String(), reader)
 	if err != nil {
-		return fmt.Errorf("build Databag request")
+		return nil, nil, fmt.Errorf("build Databag request")
 	}
 	if body != nil && contentType != "" {
 		request.Header.Set("Content-Type", contentType)
 	}
 	response, err := client.httpClient.Do(request)
 	if err != nil {
-		return &DatabagAPIError{Method: method, Path: path}
+		return nil, nil, &DatabagAPIError{Method: method, Path: path}
 	}
 	defer response.Body.Close()
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return &DatabagAPIError{Method: method, Path: path, StatusCode: response.StatusCode}
+		return nil, nil, &DatabagAPIError{Method: method, Path: path, StatusCode: response.StatusCode}
 	}
-	if output == nil {
-		return nil
+	responseBody, err := io.ReadAll(response.Body)
+	if err != nil {
+		return nil, nil, fmt.Errorf("read Databag response")
 	}
-	if err := json.NewDecoder(response.Body).Decode(output); err != nil && !errors.Is(err, io.EOF) {
-		return fmt.Errorf("decode Databag response")
+	return responseBody, response.Header, nil
+}
+
+func parseTopicRevision(headers http.Header) (int64, error) {
+	value := headers.Get("topic-revision")
+	if value == "" {
+		return 0, errors.New("Databag topic revision is unavailable")
 	}
-	return nil
+	revision, err := strconv.ParseInt(value, 10, 64)
+	if err != nil || revision < 0 {
+		return 0, errors.New("Databag topic revision is invalid")
+	}
+	return revision, nil
 }
 
 func tokenQuery(tokenType, token string) url.Values {

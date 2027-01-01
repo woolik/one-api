@@ -24,6 +24,7 @@ type ConversationRow struct {
 	OwnerDatabagGUID     string    `json:"ownerDatabagGuid"`
 	RecipientDatabagGUID string    `json:"recipientDatabagGuid"`
 	ChannelID            string    `json:"channelId"`
+	TopicRevision        int64     `json:"topicRevision"`
 	CreatedAt            time.Time `json:"createdAt"`
 	UpdatedAt            time.Time `json:"updatedAt"`
 }

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -70,6 +71,7 @@ type Conversation struct {
 	RecipientUserID int       `json:"recipientUserId"`
 	Title           string    `json:"title"`
 	LastMessage     *Message  `json:"lastMessage,omitempty"`
+	TopicRevision   int64     `json:"topicRevision"`
 	UpdatedAt       time.Time `json:"updatedAt"`
 }
 
@@ -277,30 +279,17 @@ func (server *Server) handleListConversations(w http.ResponseWriter, r *http.Req
 		if auth.User.ID != row.OwnerUserID && auth.User.ID != row.RecipientUserID {
 			continue
 		}
-		token, tokenType, err := server.conversationAccess(r.Context(), auth, row)
-		if err != nil {
-			continue
-		}
-		topics, err := server.databag.Topics(r.Context(), token, tokenType, row.ChannelID)
-		if err != nil {
-			continue
-		}
-		messages := normalizeMessages(row, topics, users)
-		last := len(messages) - 1
 		conversation := Conversation{
 			ID:              row.ID,
 			OwnerUserID:     row.OwnerUserID,
 			RecipientUserID: row.RecipientUserID,
+			TopicRevision:   row.TopicRevision,
 			UpdatedAt:       row.UpdatedAt,
 		}
 		if auth.User.ID == row.OwnerUserID {
 			conversation.Title = users[row.RecipientUserID]
 		} else {
 			conversation.Title = users[row.OwnerUserID]
-		}
-		if last >= 0 {
-			conversation.LastMessage = &messages[last]
-			conversation.UpdatedAt = messages[last].CreatedAt
 		}
 		conversations = append(conversations, conversation)
 	}
@@ -409,18 +398,34 @@ func (server *Server) handleCreateConversation(w http.ResponseWriter, r *http.Re
 }
 
 func (server *Server) handleMessages(w http.ResponseWriter, r *http.Request, auth appAuth, row ConversationRow) {
+	sinceRevision := int64(0)
+	if rawRevision := r.URL.Query().Get("revision"); rawRevision != "" {
+		parsedRevision, err := strconv.ParseInt(rawRevision, 10, 64)
+		if err != nil || parsedRevision < 0 {
+			writeError(w, http.StatusBadRequest, "REVISION_INVALID")
+			return
+		}
+		sinceRevision = parsedRevision
+	}
+	if sinceRevision > row.TopicRevision {
+		sinceRevision = row.TopicRevision
+	}
 	token, tokenType, err := server.conversationAccess(r.Context(), auth, row)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "DATABAG_UNAVAILABLE")
 		return
 	}
-	topics, err := server.databag.Topics(r.Context(), token, tokenType, row.ChannelID)
+	topics, revision, err := server.databag.Topics(r.Context(), token, tokenType, row.ChannelID, sinceRevision)
 	if err != nil {
 		writeError(w, databagStatusCode(err), "DATABAG_UNAVAILABLE")
 		return
 	}
+	server.saveTopicRevision(row.ID, revision)
 	users := server.userLookup(r.Context())
-	writeJSON(w, http.StatusOK, map[string]any{"messages": normalizeMessages(row, topics, users)})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"messages": normalizeMessages(row, topics, users),
+		"revision": revision,
+	})
 }
 
 func (server *Server) handleSendMessage(w http.ResponseWriter, r *http.Request, auth appAuth, row ConversationRow) {
@@ -443,6 +448,7 @@ func (server *Server) handleSendMessage(w http.ResponseWriter, r *http.Request, 
 		writeError(w, databagStatusCode(err), "DATABAG_UNAVAILABLE")
 		return
 	}
+	server.saveTopicRevision(row.ID, topic.Revision)
 	server.touchConversation(row.ID)
 	users := server.userLookup(r.Context())
 	message := Message{
@@ -518,6 +524,7 @@ func (server *Server) handleShare(w http.ResponseWriter, r *http.Request, auth a
 		writeError(w, databagStatusCode(err), "DATABAG_UPLOAD_FAILED")
 		return
 	}
+	server.saveTopicRevision(row.ID, topic.Revision)
 	server.touchConversation(row.ID)
 	users := server.userLookup(r.Context())
 	message := Message{
@@ -766,6 +773,23 @@ func (server *Server) touchConversation(conversationID string) {
 		state.Conversations[conversationID] = row
 		_ = server.state.Save(state)
 	}
+}
+
+func (server *Server) saveTopicRevision(conversationID string, revision int64) {
+	if revision <= 0 {
+		return
+	}
+	state, err := server.state.Load()
+	if err != nil {
+		return
+	}
+	row, found := state.Conversations[conversationID]
+	if !found || row.TopicRevision >= revision {
+		return
+	}
+	row.TopicRevision = revision
+	state.Conversations[conversationID] = row
+	_ = server.state.Save(state)
 }
 
 func (server *Server) userLookup(ctx context.Context) map[int]string {
