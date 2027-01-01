@@ -8,6 +8,12 @@ INSTALL_DIR="/opt/collab-hub"
 STATE_DIR="/var/lib/collab-hub"
 STATE_FILE="$STATE_DIR/state.json"
 
+read_env_value() {
+  local file="$1"
+  local key="$2"
+  sudo awk -v key="$key" -F= '$1 == key { sub(/^[^=]*=/, ""); print; exit }' "$file"
+}
+
 remote_url="$(git -C "$REPO_ROOT" remote get-url origin)"
 case "$remote_url" in
   *woolik/one-api*) ;;
@@ -17,22 +23,11 @@ case "$remote_url" in
     ;;
 esac
 
-if [ ! -f /etc/default/collab-hub ]; then
-  echo "error: /etc/default/collab-hub is required" >&2
-  exit 1
-fi
-if [ ! -f /etc/default/one-api ]; then
-  echo "error: /etc/default/one-api is required for SQL_DSN" >&2
-  exit 1
-fi
+DATABAG_URL="$(read_env_value /etc/default/collab-hub DATABAG_URL)"
+DATABAG_ADMIN_TOKEN="$(read_env_value /etc/default/collab-hub DATABAG_ADMIN_TOKEN)"
+SQL_DSN="$(read_env_value /etc/default/one-api SQL_DSN)"
 
-set -a
-# shellcheck disable=SC1091
-source /etc/default/collab-hub
-# shellcheck disable=SC1091
-source /etc/default/one-api
-set +a
-case "${DATABAG_URL:-}" in
+case "$DATABAG_URL" in
   https://*) ;;
   http://127.0.0.1:*|http://localhost:*) ;;
   *)
@@ -40,7 +35,7 @@ case "${DATABAG_URL:-}" in
     exit 1
     ;;
 esac
-if [ -z "${DATABAG_ADMIN_TOKEN:-}" ] || [ -z "${SQL_DSN:-}" ]; then
+if [ -z "$DATABAG_ADMIN_TOKEN" ] || [ -z "$SQL_DSN" ]; then
   echo "error: DATABAG_ADMIN_TOKEN and SQL_DSN must be set" >&2
   exit 1
 fi
