@@ -93,7 +93,7 @@ systemctl show one-api -p FragmentPath -p DropInPaths -p ExecStart
 - Databag deployment must apply `scripts/databag-logger-redaction.patch`; its logger must redact query keys `token`, `agent`, and `contact`. The patch and its test were verified against upstream `balzack/databag` on 2027-01-01.
 - Build Databag images from the official Alpine image as both builder and runtime; `golang:bookworm` produces an incompatible glibc binary.
 - Collab Hub builds with `CGO_ENABLED=1` because its read-only roster source uses `github.com/mattn/go-sqlite3`; do not switch that build to CGO-disabled without replacing the roster source.
-- Verified 2027-01-01: Collab Hub deployed from `origin/main@c5eee10`, Databag HTTPS on `172.17.3.182:7443`, firewall allows only `172.17.3.183`, and `https://token-hub.szeastroc.com/collab/healthz` returns 200. Re-verify after upgrades.
+- Verified 2027-01-01: Collab Hub deployed from `origin/main@dc3cdfa`, Databag HTTPS on `172.17.3.182:7443`, firewall allows only `172.17.3.183`, and `https://token-hub.szeastroc.com/collab/healthz` returns 200. Re-verify after upgrades.
 - Hub changes require `go test ./cmd/collab-hub`; deployment also requires the standard gate `go test . ./controller ./model`.
 
 ## Dongbuddy account invariants
