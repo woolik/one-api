@@ -45,16 +45,17 @@ sudo chmod 0700 "$STATE_DIR"
 sudo install -m 0755 "/tmp/collab-sync-$commit" "$INSTALL_DIR/collab-sync"
 sudo install -m 0644 "$REPO_ROOT/scripts/collab-sync.service" "/etc/systemd/system/collab-sync.service"
 sudo systemctl daemon-reload
+started_at="$(date --iso-8601=seconds)"
 sudo systemctl restart "$SERVICE_NAME"
 
 ready=0
-for _ in $(seq 1 60); do
+for _ in $(seq 1 300); do
   state="$(systemctl is-active "$SERVICE_NAME")"
   if [ "$state" != "active" ]; then
     sleep 1
     continue
   fi
-  if journalctl -u "$SERVICE_NAME" --since '2 minutes ago' --no-pager | grep -q 'sync completed:'; then
+  if journalctl -u "$SERVICE_NAME" --since "$started_at" --no-pager | grep -q 'sync completed:'; then
     ready=1
     break
   fi
